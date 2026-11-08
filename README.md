@@ -404,14 +404,15 @@ secrets; filter via `RUST_LOG`).
 
 GitHub Actions on every push/PR: `cargo fmt --check`, `clippy -D warnings`,
 the full test suite (`--locked`), a release build smoke, `cargo audit`
-(advisories), `cargo deny` (licenses/bans/sources) — plus a monthly
-models.dev snapshot-drift check that fails if `xtask gen-providers` would
-change the bundled catalog, and a weekly `cargo outdated --root-deps-only`
-direct-dependency drift report (scheduled runs only; stale deps never block
+(advisories), `cargo deny` (licenses/bans/sources), plus the models.dev
+snapshot and prompt-file drift checks. A separate scheduled workflow runs
+the catalog-drift check monthly and a weekly `cargo outdated
+--root-deps-only` report for every workspace member (stale deps never block
 PRs). Tagging `v*` builds release binaries for linux (x86_64, aarch64-musl
 via cross) and macOS (x86_64, aarch64); tarballs ship the binary plus
 `prompts/*.md`, `prompts/system-prompts/`, `prompts/task-prompts/` and
-`providers/example.toml.example`.
+`providers/example.toml.example`. Manual `workflow_dispatch` runs build and
+package the matrix without publishing.
 
 ## Architecture
 
