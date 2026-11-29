@@ -98,7 +98,9 @@ jobs:
       # while `cargo audit` exits non-zero on vulnerabilities alone.
       # Pinned so a new tool release cannot break CI without review.
       - run: cargo install --locked cargo-audit --version 0.22.2
-      - run: cargo audit
+      # Warnings are failures too: an unmaintained or yanked crate should not
+      # sit in the tree silently.
+      - run: cargo audit -D warnings
 
   deny:
     name: cargo deny (licenses/bans/sources)

@@ -181,10 +181,10 @@ fn build_snapshot(
 }
 
 fn cache_age_ok(meta: &SnapshotMeta, ttl: Duration) -> bool {
-    match chrono::DateTime::parse_from_rfc3339(&meta.fetched_at) {
+    match meta.fetched_at.parse::<jiff::Timestamp>() {
         Ok(ts) => {
-            let age = chrono::Utc::now().signed_duration_since(ts.with_timezone(&chrono::Utc));
-            age.num_seconds() >= 0 && age.to_std().unwrap_or_default() < ttl
+            let age = jiff::Timestamp::now().duration_since(ts);
+            age.as_secs() >= 0 && age.unsigned_abs() < ttl
         }
         Err(_) => false,
     }

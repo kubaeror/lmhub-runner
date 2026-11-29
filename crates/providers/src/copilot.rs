@@ -258,7 +258,7 @@ pub async fn copilot_token(github_token: &str) -> Result<(String, i64)> {
     let expires_at = parsed
         .get("expires_at")
         .and_then(|v| v.as_i64())
-        .unwrap_or_else(|| chrono::Utc::now().timestamp() + 1_500);
+        .unwrap_or_else(|| jiff::Timestamp::now().as_second() + 1_500);
     Ok((token, expires_at))
 }
 
