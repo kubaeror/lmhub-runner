@@ -25,6 +25,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.abliteratedllm.dev/v1",
+      "env": [
+        "ABLITERATEDLLM_API_KEY"
+      ],
+      "id": "abliteratedllm",
+      "key_envs": [
+        "ABLITERATEDLLM_API_KEY"
+      ],
+      "name": "AbliteratedLLM",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.abliteration.ai/v1",
       "env": [
         "ABLIT_KEY"
@@ -46,6 +58,30 @@
         "ABOVE_API_KEY"
       ],
       "name": "above.dev",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.prod.adaptionlabs.ai/api/v1",
+      "env": [
+        "ADAPTION_API_KEY"
+      ],
+      "id": "adaption",
+      "key_envs": [
+        "ADAPTION_API_KEY"
+      ],
+      "name": "Adaption",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://adzukiai.com/v1",
+      "env": [
+        "ADZUKI_API_KEY"
+      ],
+      "id": "adzuki",
+      "key_envs": [
+        "ADZUKI_API_KEY"
+      ],
+      "name": "Adzuki AI",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -109,6 +145,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://aigrow.gg/v1",
+      "env": [
+        "AIGROW_API_KEY"
+      ],
+      "id": "aigrow",
+      "key_envs": [
+        "AIGROW_API_KEY"
+      ],
+      "name": "AIGROW",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": null,
       "env": [
         "AIHUBMIX_API_KEY"
@@ -145,6 +193,30 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.aipowergrid.io/v1",
+      "env": [
+        "AIPG_API_KEY"
+      ],
+      "id": "aipg",
+      "key_envs": [
+        "AIPG_API_KEY"
+      ],
+      "name": "AI Power Grid",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://aistupidlevel.info/v1",
+      "env": [
+        "AISTUPIDLEVEL_API_KEY"
+      ],
+      "id": "aistupidlevel",
+      "key_envs": [
+        "AISTUPIDLEVEL_API_KEY"
+      ],
+      "name": "AI Stupid Level",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.aixy-gateway.com/v1",
       "env": [
         "AIXY_API_KEY"
@@ -157,7 +229,7 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
-      "api": "https://aki.io/v1",
+      "api": "https://aki.io/openai/v1",
       "env": [
         "AKI_IO_API_KEY"
       ],
@@ -282,6 +354,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.anonrouter.ai/v1",
+      "env": [
+        "ANONROUTER_API_KEY"
+      ],
+      "id": "anonrouter",
+      "key_envs": [
+        "ANONROUTER_API_KEY"
+      ],
+      "name": "AnonRouter",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": null,
       "env": [
         "ANTHROPIC_API_KEY"
@@ -303,6 +387,18 @@
         "ANYAPI_API_KEY"
       ],
       "name": "AnyAPI",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.apiko.app/v1",
+      "env": [
+        "APIKO_API_KEY"
+      ],
+      "id": "apiko",
+      "key_envs": [
+        "APIKO_API_KEY"
+      ],
+      "name": "APIKO",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -330,6 +426,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.augureai.ca/v1",
+      "env": [
+        "AUGURE_API_KEY"
+      ],
+      "id": "augure",
+      "key_envs": [
+        "AUGURE_API_KEY"
+      ],
+      "name": "Augure",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.auriko.ai/v1",
       "env": [
         "AURIKO_API_KEY"
@@ -339,6 +447,18 @@
         "AURIKO_API_KEY"
       ],
       "name": "Auriko",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.autarcho.com/v1",
+      "env": [
+        "AUTARCHO_API_KEY"
+      ],
+      "id": "autarcho",
+      "key_envs": [
+        "AUTARCHO_API_KEY"
+      ],
+      "name": "Autarcho",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -368,7 +488,7 @@
       "npm": "@ai-sdk/azure"
     },
     {
-      "api": "https://api.tbox.cn/api/llm/v1",
+      "api": "https://api.ant-ling.com/v1",
       "env": [
         "BAILING_API_TOKEN"
       ],
@@ -452,6 +572,42 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://router.bumo.ai/v1",
+      "env": [
+        "BUMO_API_KEY"
+      ],
+      "id": "bumo",
+      "key_envs": [
+        "BUMO_API_KEY"
+      ],
+      "name": "Bumo Router",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://ark.ap-southeast.bytepluses.com/api/v3",
+      "env": [
+        "BYTEPLUS_API_KEY"
+      ],
+      "id": "byteplus",
+      "key_envs": [
+        "BYTEPLUS_API_KEY"
+      ],
+      "name": "BytePlus ModelArk",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.cedarllm.com/v1",
+      "env": [
+        "CEDARLLM_API_KEY"
+      ],
+      "id": "cedarllm",
+      "key_envs": [
+        "CEDARLLM_API_KEY"
+      ],
+      "name": "CedarLLM",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": null,
       "env": [
         "CEREBRAS_API_KEY"
@@ -462,6 +618,42 @@
       ],
       "name": "Cerebras",
       "npm": "@ai-sdk/cerebras"
+    },
+    {
+      "api": "https://api.cheapaimodel.ai/v1",
+      "env": [
+        "CHEAPAIMODEL_API_KEY"
+      ],
+      "id": "cheapaimodel",
+      "key_envs": [
+        "CHEAPAIMODEL_API_KEY"
+      ],
+      "name": "cheapaimodel",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.cheapest-token.com/v1",
+      "env": [
+        "CHEAPEST_TOKEN_API_KEY"
+      ],
+      "id": "cheapest-token",
+      "key_envs": [
+        "CHEAPEST_TOKEN_API_KEY"
+      ],
+      "name": "CheapestToken",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://cheapllm.shop/v1",
+      "env": [
+        "CHEAPLLM_API_KEY"
+      ],
+      "id": "cheapllm",
+      "key_envs": [
+        "CHEAPLLM_API_KEY"
+      ],
+      "name": "cheapllm.shop",
+      "npm": "@ai-sdk/openai-compatible"
     },
     {
       "api": "https://llm.chutes.ai/v1",
@@ -509,6 +701,18 @@
         "CLINE_API_KEY"
       ],
       "name": "ClinePass",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.cloudcode.one/v1",
+      "env": [
+        "CLOUDCODE_API_KEY"
+      ],
+      "id": "cloudcode",
+      "key_envs": [
+        "CLOUDCODE_API_KEY"
+      ],
+      "name": "CloudCode.ONE",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -572,6 +776,30 @@
         "CMD_API_KEY"
       ],
       "name": "CommandCode",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.concentrate.ai/v1",
+      "env": [
+        "CONCENTRATE_API_KEY"
+      ],
+      "id": "concentrate",
+      "key_envs": [
+        "CONCENTRATE_API_KEY"
+      ],
+      "name": "Concentrate",
+      "npm": "@ai-sdk/openai"
+    },
+    {
+      "api": "https://api.confidential.ai/v1",
+      "env": [
+        "CONFIDENTIAL_API_KEY"
+      ],
+      "id": "confidential-ai",
+      "key_envs": [
+        "CONFIDENTIAL_API_KEY"
+      ],
+      "name": "Confidential AI",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -696,6 +924,30 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://gateway.dothoosh.com/v1",
+      "env": [
+        "DOTHOOSH_API_KEY"
+      ],
+      "id": "dothoosh",
+      "key_envs": [
+        "DOTHOOSH_API_KEY"
+      ],
+      "name": "DotHoosh",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.doubleword.ai/v1",
+      "env": [
+        "DOUBLEWORD_API_KEY"
+      ],
+      "id": "doubleword",
+      "key_envs": [
+        "DOUBLEWORD_API_KEY"
+      ],
+      "name": "Doubleword",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://chat.d.run/v1",
       "env": [
         "DRUN_API_KEY"
@@ -768,6 +1020,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.entrim.ai/v1",
+      "env": [
+        "ENTRIM_API_KEY"
+      ],
+      "id": "entrim",
+      "key_envs": [
+        "ENTRIM_API_KEY"
+      ],
+      "name": "Entrim",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://models.think.evroc.com/v1",
       "env": [
         "EVROC_API_KEY"
@@ -777,6 +1041,18 @@
         "EVROC_API_KEY"
       ],
       "name": "evroc",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.ezkielyna.store/v1",
+      "env": [
+        "EZKIELYNA_API_KEY"
+      ],
+      "id": "ezkielyna",
+      "key_envs": [
+        "EZKIELYNA_API_KEY"
+      ],
+      "name": "Ezkielyna",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -792,6 +1068,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.ai.50x.energy/v1",
+      "env": [
+        "FIFTYX_API_KEY"
+      ],
+      "id": "fiftyx",
+      "key_envs": [
+        "FIFTYX_API_KEY"
+      ],
+      "name": "50X",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.fireworks.ai/inference/v1/",
       "env": [
         "FIREWORKS_API_KEY"
@@ -801,6 +1089,18 @@
         "FIREWORKS_API_KEY"
       ],
       "name": "Fireworks AI",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.fortytwo.network/v1",
+      "env": [
+        "FORTYTWO_API_KEY"
+      ],
+      "id": "fortytwo",
+      "key_envs": [
+        "FORTYTWO_API_KEY"
+      ],
+      "name": "Fortytwo",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -814,6 +1114,18 @@
       ],
       "name": "FreeModel",
       "npm": "@ai-sdk/anthropic"
+    },
+    {
+      "api": "https://llm.scalefrequency.com/v2",
+      "env": [
+        "FREQUENCY_API_KEY"
+      ],
+      "id": "frequency",
+      "key_envs": [
+        "FREQUENCY_API_KEY"
+      ],
+      "name": "Frequency",
+      "npm": "@ai-sdk/openai-compatible"
     },
     {
       "api": "https://api.friendli.ai/serverless/v1",
@@ -837,6 +1149,18 @@
         "FROGBOT_API_KEY"
       ],
       "name": "FrogBot",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://gisoo.pro/api/v1",
+      "env": [
+        "GISOO_API_KEY"
+      ],
+      "id": "gisoo",
+      "key_envs": [
+        "GISOO_API_KEY"
+      ],
+      "name": "Gisoo",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -920,6 +1244,18 @@
       "npm": "@ai-sdk/google-vertex/anthropic"
     },
     {
+      "api": "https://model.graphn.ai/v1",
+      "env": [
+        "GRAPHN_API_KEY"
+      ],
+      "id": "graphn",
+      "key_envs": [
+        "GRAPHN_API_KEY"
+      ],
+      "name": "GraphN",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.greenpt.ai/v1",
       "env": [
         "GREENPT_API_KEY"
@@ -956,7 +1292,7 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
-      "api": "https://inference.hetzner.com/api/v1",
+      "api": "https://inference.hetzner.com/v1",
       "env": [
         "HETZNER_API_KEY"
       ],
@@ -980,6 +1316,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://router.hostinger.com/v1",
+      "env": [
+        "HOSTINGER_ROUTER_API_KEY"
+      ],
+      "id": "hostinger-router",
+      "key_envs": [
+        "HOSTINGER_ROUTER_API_KEY"
+      ],
+      "name": "Hostinger Router",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.hpc-ai.com/inference/v1",
       "env": [
         "HPC_AI_API_KEY"
@@ -992,6 +1340,30 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.modelarts-maas.com/openai/v1",
+      "env": [
+        "MAAS_API_KEY"
+      ],
+      "id": "huawei-maas",
+      "key_envs": [
+        "MAAS_API_KEY"
+      ],
+      "name": "Huawei Cloud MAAS",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.hubris.pw/v1",
+      "env": [
+        "HUBRIS_API_KEY"
+      ],
+      "id": "hubris",
+      "key_envs": [
+        "HUBRIS_API_KEY"
+      ],
+      "name": "Hubris",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://router.huggingface.co/v1",
       "env": [
         "HF_TOKEN"
@@ -1001,6 +1373,18 @@
         "HF_TOKEN"
       ],
       "name": "Hugging Face",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.node.humainaic.com/v1",
+      "env": [
+        "HUMAIN_API_KEY"
+      ],
+      "id": "humain",
+      "key_envs": [
+        "HUMAIN_API_KEY"
+      ],
+      "name": "HUMAIN",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -1076,6 +1460,18 @@
       "npm": "@ai-sdk/openai"
     },
     {
+      "api": "https://api.inferall.ai/v1",
+      "env": [
+        "INFERALL_API_KEY"
+      ],
+      "id": "inferall",
+      "key_envs": [
+        "INFERALL_API_KEY"
+      ],
+      "name": "InferAll",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://inference.net/v1",
       "env": [
         "INFERENCE_API_KEY"
@@ -1085,6 +1481,54 @@
         "INFERENCE_API_KEY"
       ],
       "name": "Inference",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://gateway.inference.coop/v1",
+      "env": [
+        "INFERENCE_COOP_API_KEY"
+      ],
+      "id": "inference-coop",
+      "key_envs": [
+        "INFERENCE_COOP_API_KEY"
+      ],
+      "name": "Inference Cooperative",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.inferenceapis.com/v1",
+      "env": [
+        "INFERENCEAPIS_API_KEY"
+      ],
+      "id": "inferenceapis",
+      "key_envs": [
+        "INFERENCEAPIS_API_KEY"
+      ],
+      "name": "Inference APIs",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.inferris.ai/v1",
+      "env": [
+        "INFERRIS_API_KEY"
+      ],
+      "id": "inferris",
+      "key_envs": [
+        "INFERRIS_API_KEY"
+      ],
+      "name": "Inferris",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.infersia.com/v1",
+      "env": [
+        "INFERSIA_API_KEY"
+      ],
+      "id": "infersia",
+      "key_envs": [
+        "INFERSIA_API_KEY"
+      ],
+      "name": "Infersia",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -1125,6 +1569,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.isoquant.ai/v1",
+      "env": [
+        "ISOQUANT_API_KEY"
+      ],
+      "id": "isoquant",
+      "key_envs": [
+        "ISOQUANT_API_KEY"
+      ],
+      "name": "Isoquant",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.iteracompute.com/v1",
       "env": [
         "ITERACOMPUTE_API_KEY"
@@ -1134,6 +1590,18 @@
         "ITERACOMPUTE_API_KEY"
       ],
       "name": "IteraCompute",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://jadai.freesrv.com/v1",
+      "env": [
+        "JAD_API_KEY"
+      ],
+      "id": "jad-ai",
+      "key_envs": [
+        "JAD_API_KEY"
+      ],
+      "name": "Jad AI",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -1158,6 +1626,42 @@
         "JIEKOU_API_KEY"
       ],
       "name": "Jiekou.AI",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://gate.joingonka.ai/v1",
+      "env": [
+        "JOINGONKA_API_KEY"
+      ],
+      "id": "joingonka",
+      "key_envs": [
+        "JOINGONKA_API_KEY"
+      ],
+      "name": "JoinGonka",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://jzstoken.com/api/v1",
+      "env": [
+        "JZSTOKEN_API_KEY"
+      ],
+      "id": "jzstoken",
+      "key_envs": [
+        "JZSTOKEN_API_KEY"
+      ],
+      "name": "JZSTOKEN",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.keln.ai/v1",
+      "env": [
+        "KELN_API_KEY"
+      ],
+      "id": "keln",
+      "key_envs": [
+        "KELN_API_KEY"
+      ],
+      "name": "Keln",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -1209,6 +1713,30 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.kitani.ai/v1",
+      "env": [
+        "KITANI_API_KEY"
+      ],
+      "id": "kitani",
+      "key_envs": [
+        "KITANI_API_KEY"
+      ],
+      "name": "Kitani",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.klavo.ru/v1",
+      "env": [
+        "KLAVO_API_KEY"
+      ],
+      "id": "klavo",
+      "key_envs": [
+        "KLAVO_API_KEY"
+      ],
+      "name": "Klavo AI",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api-gw.klok.ipaas.se/proxy/kloker-key/v1",
       "env": [
         "KLOKINTEGRATION_API_KEY"
@@ -1218,6 +1746,18 @@
         "KLOKINTEGRATION_API_KEY"
       ],
       "name": "klokintegration.se",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://korouter.ai/v1",
+      "env": [
+        "KOROUTER_API_KEY"
+      ],
+      "id": "korouter",
+      "key_envs": [
+        "KOROUTER_API_KEY"
+      ],
+      "name": "KoRouter",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -1245,15 +1785,15 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
-      "api": "https://api.getlilac.com/v1",
+      "api": "https://api.kunavo.com/v1",
       "env": [
-        "LILAC_API_KEY"
+        "KUNAVO_API_KEY"
       ],
-      "id": "lilac",
+      "id": "kunavo",
       "key_envs": [
-        "LILAC_API_KEY"
+        "KUNAVO_API_KEY"
       ],
-      "name": "Lilac",
+      "name": "Kunavo",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -1266,6 +1806,18 @@
         "LIQUID_API_KEY"
       ],
       "name": "Liquid Inference",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.lithosai.cloud/v1",
+      "env": [
+        "LITHOSAI_API_KEY"
+      ],
+      "id": "lithosai",
+      "key_envs": [
+        "LITHOSAI_API_KEY"
+      ],
+      "name": "LithosAI",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -1329,6 +1881,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.logits.com/v1",
+      "env": [
+        "LOGITS_API_KEY"
+      ],
+      "id": "logits",
+      "key_envs": [
+        "LOGITS_API_KEY"
+      ],
+      "name": "Logits",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.longcat.chat/openai",
       "env": [
         "LONGCAT_API_KEY"
@@ -1365,6 +1929,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.lyceum.technology/openai/v1",
+      "env": [
+        "LYCEUM_API_KEY"
+      ],
+      "id": "lyceum",
+      "key_envs": [
+        "LYCEUM_API_KEY"
+      ],
+      "name": "Lyceum",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "http://127.0.0.1:8081/v1",
       "env": [
         "LYNKR_API_KEY"
@@ -1374,6 +1950,18 @@
         "LYNKR_API_KEY"
       ],
       "name": "Lynkr",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.mallardai.co.uk/v1",
+      "env": [
+        "MALLARD_API_KEY"
+      ],
+      "id": "mallard",
+      "key_envs": [
+        "MALLARD_API_KEY"
+      ],
+      "name": "Mallard AI",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -1398,6 +1986,18 @@
         "MELIOUS_API_KEY"
       ],
       "name": "Melious",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://meragpt.com/v1",
+      "env": [
+        "MERAGPT_API_KEY"
+      ],
+      "id": "meragpt",
+      "key_envs": [
+        "MERAGPT_API_KEY"
+      ],
+      "name": "meraGPT",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -1569,6 +2169,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.moneo.one/v1",
+      "env": [
+        "MONEO_API_KEY"
+      ],
+      "id": "moneo",
+      "key_envs": [
+        "MONEO_API_KEY"
+      ],
+      "name": "Moneo",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.moonshot.ai/v1",
       "env": [
         "MOONSHOT_API_KEY"
@@ -1714,6 +2326,30 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.nodecode.ai/v1",
+      "env": [
+        "NODECODE_API_KEY"
+      ],
+      "id": "nodecode",
+      "key_envs": [
+        "NODECODE_API_KEY"
+      ],
+      "name": "Nodecode",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://nokeep.ai/v1",
+      "env": [
+        "NOKEEP_API_KEY"
+      ],
+      "id": "nokeep",
+      "key_envs": [
+        "NOKEEP_API_KEY"
+      ],
+      "name": "nokeep",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.nova.amazon.com/v1",
       "env": [
         "NOVA_API_KEY"
@@ -1747,6 +2383,30 @@
         "NVIDIA_API_KEY"
       ],
       "name": "Nvidia",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://oathbreaker.ai/v1",
+      "env": [
+        "OATHBREAKER_API_KEY"
+      ],
+      "id": "oathbreaker",
+      "key_envs": [
+        "OATHBREAKER_API_KEY"
+      ],
+      "name": "Oathbreaker AI",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://obscurify.ai/v1",
+      "env": [
+        "OBSCURIFY_API_KEY"
+      ],
+      "id": "obscurify",
+      "key_envs": [
+        "OBSCURIFY_API_KEY"
+      ],
+      "name": "Obscurify.ai",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -1870,6 +2530,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.outerlabs.ai/v1",
+      "env": [
+        "OUTERLABS_API_KEY"
+      ],
+      "id": "outerlabs",
+      "key_envs": [
+        "OUTERLABS_API_KEY"
+      ],
+      "name": "Outer Labs",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
       "env": [
         "OVHCLOUD_API_KEY"
@@ -1879,6 +2551,18 @@
         "OVHCLOUD_API_KEY"
       ],
       "name": "OVHcloud AI Endpoints",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://paraloncloud.com/v1",
+      "env": [
+        "PARALONCLOUD_API_KEY"
+      ],
+      "id": "paraloncloud",
+      "key_envs": [
+        "PARALONCLOUD_API_KEY"
+      ],
+      "name": "ParalonCloud",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -1930,6 +2614,30 @@
       "npm": "@ai-sdk/openai"
     },
     {
+      "api": "https://inference.phala.com/v1",
+      "env": [
+        "PHALA_AI_API_KEY"
+      ],
+      "id": "phala",
+      "key_envs": [
+        "PHALA_AI_API_KEY"
+      ],
+      "name": "Phala",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://router.phase.xyz/v1",
+      "env": [
+        "PHASE_API_KEY"
+      ],
+      "id": "phase",
+      "key_envs": [
+        "PHASE_API_KEY"
+      ],
+      "name": "Phase Router",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.fastino.ai/v1",
       "env": [
         "PIONEER_API_KEY"
@@ -1966,6 +2674,30 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.powerspring.eu/v1",
+      "env": [
+        "POWERSPRING_API_KEY"
+      ],
+      "id": "powerspring",
+      "key_envs": [
+        "POWERSPRING_API_KEY"
+      ],
+      "name": "Powerspring",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.primalabs.ai/v1",
+      "env": [
+        "PRIMALABS_API_KEY"
+      ],
+      "id": "primalabs",
+      "key_envs": [
+        "PRIMALABS_API_KEY"
+      ],
+      "name": "PrimaLabs",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.pinference.ai/api/v1",
       "env": [
         "PRIME_API_KEY"
@@ -1987,6 +2719,18 @@
         "PRIVATEMODE_API_KEY"
       ],
       "name": "Privatemode AI",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://proxystacks.com/v1",
+      "env": [
+        "RELAY_API_KEY"
+      ],
+      "id": "proxystacks",
+      "key_envs": [
+        "RELAY_API_KEY"
+      ],
+      "name": "ProxyStacks Relay",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -2026,6 +2770,18 @@
       "npm": "@qvac/ai-sdk-provider"
     },
     {
+      "api": "https://api.rayline.ai/v1",
+      "env": [
+        "RAYLINE_API_KEY"
+      ],
+      "id": "rayline",
+      "key_envs": [
+        "RAYLINE_API_KEY"
+      ],
+      "name": "Rayline",
+      "npm": "@ai-sdk/anthropic"
+    },
+    {
       "api": "https://api.reflection.ai/openai/v1",
       "env": [
         "REFLECTION_API_KEY"
@@ -2035,6 +2791,18 @@
         "REFLECTION_API_KEY"
       ],
       "name": "Reflection",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.refuseless.com/v1",
+      "env": [
+        "REFUSELESS_API_KEY"
+      ],
+      "id": "refuseless",
+      "key_envs": [
+        "REFUSELESS_API_KEY"
+      ],
+      "name": "Refuseless",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -2074,6 +2842,30 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://www.ruapi.ai/v1",
+      "env": [
+        "RUAPI_API_KEY"
+      ],
+      "id": "ruapi",
+      "key_envs": [
+        "RUAPI_API_KEY"
+      ],
+      "name": "RuAPI",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.runcrate.ai/v1",
+      "env": [
+        "RUNCRATE_API_KEY"
+      ],
+      "id": "runcrate",
+      "key_envs": [
+        "RUNCRATE_API_KEY"
+      ],
+      "name": "Runcrate",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.runinfra.ai/v1",
       "env": [
         "RUNINFRA_GATEWAY_KEY"
@@ -2083,6 +2875,18 @@
         "RUNINFRA_GATEWAY_KEY"
       ],
       "name": "RunInfra",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.privatedeskai.com/v1",
+      "env": [
+        "SAGG_API_KEY"
+      ],
+      "id": "sagg",
+      "key_envs": [
+        "SAGG_API_KEY"
+      ],
+      "name": "SAGG",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -2122,6 +2926,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.sandbase.ai/v1",
+      "env": [
+        "SANDBASE_API_KEY"
+      ],
+      "id": "sandbase",
+      "key_envs": [
+        "SANDBASE_API_KEY"
+      ],
+      "name": "SandBase",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": null,
       "env": [
         "AICORE_SERVICE_KEY"
@@ -2134,7 +2950,7 @@
       "npm": "@jerome-benoit/sap-ai-provider-v2"
     },
     {
-      "api": "https://api.sarvam.ai/v1",
+      "api": "https://api.sarvam.ai/v2",
       "env": [
         "SARVAM_API_KEY"
       ],
@@ -2231,6 +3047,30 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://router.sokkan.ch/v1",
+      "env": [
+        "SOKKAN_API_KEY"
+      ],
+      "id": "sokkan",
+      "key_envs": [
+        "SOKKAN_API_KEY"
+      ],
+      "name": "SOKKAN Router",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.sparrowcodes.com/v1",
+      "env": [
+        "SPARROWCODES_API_KEY"
+      ],
+      "id": "sparrowcodes",
+      "key_envs": [
+        "SPARROWCODES_API_KEY"
+      ],
+      "name": "SparrowCodes",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.openai-compat.model-serving.eu01.onstackit.cloud/v1",
       "env": [
         "STACKIT_API_KEY"
@@ -2252,6 +3092,18 @@
         "STANDARDCOMPUTE_API_KEY"
       ],
       "name": "Standard Compute",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.steadyrouter.com/v1",
+      "env": [
+        "STEADYROUTER_API_KEY"
+      ],
+      "id": "steadyrouter",
+      "key_envs": [
+        "STEADYROUTER_API_KEY"
+      ],
+      "name": "SteadyRouter",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -2303,6 +3155,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://llm.stoney-cloud.com/v1",
+      "env": [
+        "STONEY_API_KEY"
+      ],
+      "id": "stepping-stone",
+      "key_envs": [
+        "STONEY_API_KEY"
+      ],
+      "name": "stepping stone AG",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.subconscious.dev/v1",
       "env": [
         "SUBCONSCIOUS_API_KEY"
@@ -2327,6 +3191,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.superbot.gg/v1",
+      "env": [
+        "SUPERBOT_API_KEY"
+      ],
+      "id": "superbot-gg",
+      "key_envs": [
+        "SUPERBOT_API_KEY"
+      ],
+      "name": "superbot",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.synthetic.new/openai/v1",
       "env": [
         "SYNTHETIC_API_KEY"
@@ -2339,15 +3215,39 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
-      "api": "https://api.temprhq.io/v1",
+      "api": "https://synthorai.io/v1",
       "env": [
-        "TEMPR_API_KEY"
+        "SYNTHORAI_API_KEY"
       ],
-      "id": "tempr",
+      "id": "synthorai",
       "key_envs": [
-        "TEMPR_API_KEY"
+        "SYNTHORAI_API_KEY"
       ],
-      "name": "Tempr Gateway",
+      "name": "Synthorai",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.teamorouter.com/v1",
+      "env": [
+        "TEAMOROUTER_API_KEY"
+      ],
+      "id": "teamorouter",
+      "key_envs": [
+        "TEAMOROUTER_API_KEY"
+      ],
+      "name": "TeamoRouter",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.teapotrouter.com/v1",
+      "env": [
+        "TEAPOT_ROUTER_API_KEY"
+      ],
+      "id": "teapot-router",
+      "key_envs": [
+        "TEAPOT_ROUTER_API_KEY"
+      ],
+      "name": "Teapot Router",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -2363,7 +3263,7 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
-      "api": "https://api.lkeap.cloud.tencent.com/plan/v3",
+      "api": "https://tokenhub.tencentmaas.com/plan/v3",
       "env": [
         "TENCENT_TOKEN_PLAN_API_KEY"
       ],
@@ -2372,6 +3272,18 @@
         "TENCENT_TOKEN_PLAN_API_KEY"
       ],
       "name": "Tencent Token Plan",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://tokenhub-intl.tencentcloudmaas.com/plan/v3",
+      "env": [
+        "TENCENT_TOKEN_PLAN_API_KEY"
+      ],
+      "id": "tencent-token-plan-intl",
+      "key_envs": [
+        "TENCENT_TOKEN_PLAN_API_KEY"
+      ],
+      "name": "Tencent Token Plan (International)",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -2399,6 +3311,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://console.tenstorrent.com/v1",
+      "env": [
+        "TENSTORRENT_API_KEY"
+      ],
+      "id": "tenstorrent",
+      "key_envs": [
+        "TENSTORRENT_API_KEY"
+      ],
+      "name": "Tenstorrent",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.thegrid.ai/v1",
       "env": [
         "THEGRID_API_KEY"
@@ -2408,6 +3332,18 @@
         "THEGRID_API_KEY"
       ],
       "name": "The Grid AI",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.therouter.ai/v1",
+      "env": [
+        "THEROUTER_API_KEY"
+      ],
+      "id": "therouter",
+      "key_envs": [
+        "THEROUTER_API_KEY"
+      ],
+      "name": "TheRouter",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -2435,6 +3371,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://toapis.com/v1",
+      "env": [
+        "TOAPIS_API_KEY"
+      ],
+      "id": "toapis",
+      "key_envs": [
+        "TOAPIS_API_KEY"
+      ],
+      "name": "ToAPIs",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": null,
       "env": [
         "TOGETHER_API_KEY"
@@ -2459,6 +3407,30 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.tokenify.dev/v1",
+      "env": [
+        "TOKENIFY_API_KEY"
+      ],
+      "id": "tokenify",
+      "key_envs": [
+        "TOKENIFY_API_KEY"
+      ],
+      "name": "Tokenify",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.tokenlab.sh/v1",
+      "env": [
+        "TOKENLAB_API_KEY"
+      ],
+      "id": "tokenlab",
+      "key_envs": [
+        "TOKENLAB_API_KEY"
+      ],
+      "name": "TokenLab",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.tokenrouter.com/v1",
       "env": [
         "TOKENROUTER_API_KEY"
@@ -2471,6 +3443,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.tokenwatt.io/v1",
+      "env": [
+        "TOKENWATT_API_KEY"
+      ],
+      "id": "tokenwatt",
+      "key_envs": [
+        "TOKENWATT_API_KEY"
+      ],
+      "name": "TokenWatt",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.trustedrouter.com/v1",
       "env": [
         "TRUSTEDROUTER_API_KEY"
@@ -2480,6 +3464,18 @@
         "TRUSTEDROUTER_API_KEY"
       ],
       "name": "TrustedRouter",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.trustedtokens.eu/v1",
+      "env": [
+        "TRUSTEDTOKENS_API_KEY"
+      ],
+      "id": "trustedtokens",
+      "key_envs": [
+        "TRUSTEDTOKENS_API_KEY"
+      ],
+      "name": "TrustedTokens",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -2507,6 +3503,30 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.unbiased.ai/v1",
+      "env": [
+        "UNBIASED_API_KEY"
+      ],
+      "id": "unbiased",
+      "key_envs": [
+        "UNBIASED_API_KEY"
+      ],
+      "name": "Pareto by Unbiased",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://uncensuredai.com/v1",
+      "env": [
+        "UNCENSURED_API_KEY"
+      ],
+      "id": "uncensuredai",
+      "key_envs": [
+        "UNCENSURED_API_KEY"
+      ],
+      "name": "UncensuredAI",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.unorouter.com/v1",
       "env": [
         "UNOROUTER_API_KEY"
@@ -2516,6 +3536,30 @@
         "UNOROUTER_API_KEY"
       ],
       "name": "UnoRouter",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.unrestricted.sh/v1",
+      "env": [
+        "UNRESTRICTED_API_KEY"
+      ],
+      "id": "unrestricted",
+      "key_envs": [
+        "UNRESTRICTED_API_KEY"
+      ],
+      "name": "Unrestricted",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.uplinkswitch.com/v1",
+      "env": [
+        "UPLINKSWITCH_API_KEY"
+      ],
+      "id": "uplinkswitch",
+      "key_envs": [
+        "UPLINKSWITCH_API_KEY"
+      ],
+      "name": "UplinkSwitch",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -2565,6 +3609,18 @@
       ],
       "name": "Vercel AI Gateway",
       "npm": "@ai-sdk/gateway"
+    },
+    {
+      "api": "https://inference.verda.com/v1",
+      "env": [
+        "VERDA_INFERENCE_API_KEY"
+      ],
+      "id": "verda",
+      "key_envs": [
+        "VERDA_INFERENCE_API_KEY"
+      ],
+      "name": "Verda",
+      "npm": "@ai-sdk/openai-compatible"
     },
     {
       "api": "https://api.lab.vispark.in/v1",
@@ -2688,6 +3744,18 @@
       "npm": "watsonx-ai-provider"
     },
     {
+      "api": "https://api.watt-cloud.com/v1",
+      "env": [
+        "WATT_API_KEY"
+      ],
+      "id": "watt",
+      "key_envs": [
+        "WATT_API_KEY"
+      ],
+      "name": "Watt Cloud",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": null,
       "env": [
         "XAI_API_KEY"
@@ -2760,6 +3828,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://xxapi.ai/v1",
+      "env": [
+        "XXAPI_API_KEY"
+      ],
+      "id": "xxapi",
+      "key_envs": [
+        "XXAPI_API_KEY"
+      ],
+      "name": "xxapi",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.z.ai/api/paas/v4",
       "env": [
         "ZHIPU_API_KEY"
@@ -2798,10 +3878,12 @@
     {
       "api": "https://ai.zenifra.com/v1",
       "env": [
+        "ZENIFRA_AI_API_KEY",
         "ZENIFRA_AI_KEY"
       ],
       "id": "zenifra",
       "key_envs": [
+        "ZENIFRA_AI_API_KEY",
         "ZENIFRA_AI_KEY"
       ],
       "name": "Zenifra",
@@ -2817,6 +3899,18 @@
         "ZENMUX_API_KEY"
       ],
       "name": "ZenMux",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.zerogpu.ai/v1",
+      "env": [
+        "ZEROGPU_API_KEY"
+      ],
+      "id": "zerogpu",
+      "key_envs": [
+        "ZEROGPU_API_KEY"
+      ],
+      "name": "ZeroGPU",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -2842,8 +3936,20 @@
       ],
       "name": "Zhipu AI Coding Plan",
       "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://zro.moonmath.ai/v1",
+      "env": [
+        "ZRO_API_KEY"
+      ],
+      "id": "zro",
+      "key_envs": [
+        "ZRO_API_KEY"
+      ],
+      "name": "Zro",
+      "npm": "@ai-sdk/openai-compatible"
     }
   ],
-  "snapshot_version": "5b96633e26b331db",
+  "snapshot_version": "63b59ecdc66cb980",
   "source": "models.dev"
 }
