@@ -25,12 +25,9 @@ multiple-versions = "deny"
 # when a real policy need arises.
 deny = []
 skip = [
-    # jsonwebtoken 11.x still pulls getrandom 0.2 (rand 0.8) while the build
-    # toolchain (jobserver/cc → aws-lc-sys) uses getrandom 0.4; no upstream
-    # bump is available yet.
-    { name = "getrandom", version = "0.2" },
-    # hyper-util pins base64 0.22 while reqwest 0.13.5 uses 0.23.
-    { name = "base64", version = "0.22" },
+    # aws-lc-rs still pins untrusted 0.7 while rustls-webpki uses 0.9; no
+    # upstream release aligns them yet.
+    { name = "untrusted", version = "0.7" },
     # proc-macro ecosystem splits on syn 2.x/3.x (transitive pins).
     { name = "syn", version = "2" },
 ]

@@ -281,6 +281,68 @@ fn bearer_header(token: &str) -> (String, String) {
 mod tests {
     use super::*;
 
+    // Public test fixture — generated with `openssl genrsa -traditional`.
+    // Never use this key outside tests.
+    const TEST_RSA_PRIVATE_KEY: &str = r#"-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEAzJLHMY5ZpoMOxXMrczzQGXERrpwM0JdxT3rhht44UIMIzbKE
+DKS4vDKy6z7aSaHXTXMJ98Oojonlf6m0D/VyJ6k29CX2zORO4U3pm6G/R9+6lXej
+dSRyC/sv0ESySrJk8N/6kH9lqyxi2rYTkrffhV3OqNgHBpuHTdZkZm/UsUnLVm7d
+rDreGMWPV1KYeZ693ISBh/CAOsbK3l4jWp+0k/335+noJXPWS2XXsdZ8VfEorxg2
+xEed3fcBBppgV2AYU8WZzemP2fbjUuEYV/YIld+UF2aZ3CM79ycYFEUcOD+0z/14
+H/qjfQNkA2ht3CoSDjuYZGvOw9BcYQbVbA7pfQIDAQABAoIBABvGA6AhPN+j5GH/
+KFN9Wp1Rof5sNjstjFcnji3Sxp97orrWdSIITQJT+cGBZ35eqA3eQ+is2hn787n4
+zrbp8kUbLphH/TFE/8aL3t7fv0nhQIIhW4JAX/FreUrTwMbuYFDpf6mVejaakJMz
+7AVbzE9ddHys04tcmyqApGHZ5ezpouY1PPGyErppM976v1Ushyr42wPqCyILtBIX
+M+4s1vYwjkWrcRo9Wy4skygemGTLMGJpXrEcodPr0h9vUfpajgW71VGBfyc8TNfj
+bSbOedXaGHfX2y1B2vGc9JiUx0tIP49zUjCjxJQumCPghk+gpcsur1IPnKnGpsFb
+npnX1MsCgYEA/c5JQRbv46FWNYBqgAcEqofOAk2iGwb2haDu9zDyvDP9zbKTLseY
+dRvsTIel046ZyUT64CAYUAiYSzbKQpZ2e71jMCA64eNluRAu57VekaiWoIVvd1a3
+VCKp5OT1kvPVwDajriuzNCNldKtCk/7zL4C6Q7M8uYE+IIIy0oTP3ZcCgYEAzleI
+T2AFUsEX9j1RTmIek2GaJHVUn4VbxM6f+9ufnbLkhBYDn1KYBsD31E/1661UM+Ef
+iVpNkvT8exv5cyxKB9d07RmKPC1WDOwDI6NHTSPs22dCGZzpvBU6r+kyVglmqmPW
+hsIO+k52dvZrKF1PILSXvoX4Wh1uhtmuerJ3PAsCgYBQIFn8FJOzV3Hx/hKhTJXq
+iGk/TOcKhU46ra4DmA5p4DgWQnQ45oZ5IlGdb42olnJymjZhn4BNdAkwZaHBF+Nb
++VRhEyvDuJiarkNAn3+1mHXFQ5sHH/dMtozQWIA23ofy4M0X5W/z2+Dhzld8hZac
+vpUPXnyjS+wjMzd8QrWlDQKBgQC8EKO4VLgFWODSGckFPADKK2cmW5opWo7trbW7
+A81TGj2U9cuPZuQRI8e9xrNJfs0EC+eGdLvHeWq1eiW9h1xiEUoM3/5SIrAPTvz9
+ek/+SwQSZOamGZIfTuoScuTh7eeY3S4l3LFyChmHC8lXHNSF5pN3nvtghvq6BaU1
+R3vNSQKBgQCafc0y5rXC7Djld2NysAdKUx2pZ+H0UI2f2ln37YDZ8/MN6QOM4JcS
+lHDvwqIq0ROW6HAzEMW+EQjrS1erTXfN2xmJ6JNaAagvCeKpb3UYvU/Og7CU8evQ
+Wl1kEh283CL1kGDDTq8OtaRuFaiEsK3Oa/uF6kVEqOWXdVeB6fOrKA==
+-----END RSA PRIVATE KEY-----
+"#;
+
+    const TEST_RSA_PUBLIC_KEY: &str = r#"-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzJLHMY5ZpoMOxXMrczzQ
+GXERrpwM0JdxT3rhht44UIMIzbKEDKS4vDKy6z7aSaHXTXMJ98Oojonlf6m0D/Vy
+J6k29CX2zORO4U3pm6G/R9+6lXejdSRyC/sv0ESySrJk8N/6kH9lqyxi2rYTkrff
+hV3OqNgHBpuHTdZkZm/UsUnLVm7drDreGMWPV1KYeZ693ISBh/CAOsbK3l4jWp+0
+k/335+noJXPWS2XXsdZ8VfEorxg2xEed3fcBBppgV2AYU8WZzemP2fbjUuEYV/YI
+ld+UF2aZ3CM79ycYFEUcOD+0z/14H/qjfQNkA2ht3CoSDjuYZGvOw9BcYQbVbA7p
+fQIDAQAB
+-----END PUBLIC KEY-----
+"#;
+
+    #[test]
+    fn service_account_jwt_round_trips_with_rs256() {
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_KEY.as_bytes())
+            .expect("test RSA private key must parse");
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+            &json!({"sub": "test@example.com", "exp": 2_000_000_000u64}),
+            &key,
+        )
+        .expect("RSA JWT encode must have a crypto provider");
+
+        let decoding = jsonwebtoken::DecodingKey::from_rsa_pem(TEST_RSA_PUBLIC_KEY.as_bytes())
+            .expect("test RSA public key must parse");
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+        validation.validate_aud = false;
+        let data = jsonwebtoken::decode::<serde_json::Value>(&token, &decoding, &validation)
+            .expect("RSA JWT must verify");
+        assert_eq!(data.claims["sub"].as_str(), Some("test@example.com"));
+    }
+
     #[test]
     fn url_shapes_match_vertex_conventions() {
         assert_eq!(
