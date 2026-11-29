@@ -87,7 +87,7 @@ pub async fn execute(
     // Every run gets its own directory so reruns never clobber artifacts or
     // reuse a dirty workspace: output/{family}/{model}/{reasoning}/{start}-{id8}/
     let run_id = lmhub_core::stats::gen_run_id();
-    let started_dir = chrono::Utc::now().format("%Y%m%dT%H%M%S").to_string();
+    let started_dir = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S").to_string();
     let run_dir = spec
         .output_base
         .join(lmhub_core::family::sanitize_component(&family))

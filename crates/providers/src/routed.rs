@@ -539,7 +539,7 @@ async fn copilot_live_token(store_lock: &std::sync::Mutex<AuthStore>) -> Result<
     {
         let store = store_lock.lock().unwrap();
         if let Some(cred) = store.get(copilot::PROVIDER_ID) {
-            let now = chrono::Utc::now().timestamp();
+            let now = jiff::Timestamp::now().as_second();
             let live = cred.expires_at.map(|exp| exp > now).unwrap_or(false);
             if let (Some(access), true) = (cred.access_token.clone(), live) {
                 return Ok(access); // still valid — use as-is

@@ -253,11 +253,11 @@ fn parse_retry_after(raw: &str) -> Option<u64> {
     if let Ok(secs) = raw.trim().parse::<u64>() {
         return Some(secs);
     }
-    chrono::DateTime::parse_from_rfc2822(raw).ok().map(|dt| {
-        dt.with_timezone(&chrono::Utc)
-            .signed_duration_since(chrono::Utc::now())
-            .max(chrono::Duration::zero())
-            .num_seconds() as u64
+    jiff::fmt::rfc2822::parse(raw).ok().map(|zdt| {
+        zdt.timestamp()
+            .duration_since(jiff::Timestamp::now())
+            .as_secs()
+            .max(0) as u64
     })
 }
 
@@ -414,7 +414,9 @@ mod tests {
     #[test]
     fn parses_retry_after_formats() {
         assert_eq!(parse_retry_after("12"), Some(12));
-        let future = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc2822();
+        let future = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(30);
+        let future = future.to_zoned_datetime(jiff::tz::TimeZone::UTC);
+        let future = jiff::fmt::rfc2822::to_string(&future).unwrap();
         let got = parse_retry_after(&future).unwrap();
         assert!((25..=35).contains(&got), "{got}");
         assert_eq!(parse_retry_after("garbage"), None);

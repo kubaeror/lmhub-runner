@@ -42,7 +42,7 @@ impl StoredCredential {
         if self.kind == "oauth" {
             let valid = self
                 .expires_at
-                .map(|exp| exp > chrono::Utc::now().timestamp())
+                .map(|exp| exp > jiff::Timestamp::now().as_second())
                 .unwrap_or(true);
             return if valid {
                 self.access_token.as_deref()

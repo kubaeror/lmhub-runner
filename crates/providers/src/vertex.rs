@@ -115,7 +115,7 @@ async fn resolve_bearer(
     }
     // 2. cached in-process token
     if let Some((token, exp)) = TOKEN_CACHE.lock().unwrap().clone() {
-        if exp > chrono::Utc::now().timestamp() + TOKEN_SKEW_SECS {
+        if exp > jiff::Timestamp::now().as_second() + TOKEN_SKEW_SECS {
             return Ok(token);
         }
     }
@@ -128,7 +128,7 @@ async fn resolve_bearer(
         )
     })?;
     let (token, expires_in) = exchange_service_account_jwt(&key_path).await?;
-    let exp_at = chrono::Utc::now().timestamp() + expires_in;
+    let exp_at = jiff::Timestamp::now().as_second() + expires_in;
     *TOKEN_CACHE.lock().unwrap() = Some((token.clone(), exp_at));
     Ok(token)
 }
@@ -152,7 +152,7 @@ async fn exchange_service_account_jwt(key_path: &str) -> Result<(String, i64)> {
         .unwrap_or(OAUTH_TOKEN_URL);
     validate_token_uri(token_uri)?;
 
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let claims = json!({
         "iss": client_email,
         "scope": CLOUD_PLATFORM_SCOPE,

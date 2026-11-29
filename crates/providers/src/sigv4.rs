@@ -109,7 +109,9 @@ pub fn sign(request: &SigV4Request<'_>, amz_date: &str) -> SignedHeaders {
 
 /// Current `x-amz-date` timestamp (UTC).
 pub fn amz_date_now() -> String {
-    chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
+    jiff::Timestamp::now()
+        .strftime("%Y%m%dT%H%M%SZ")
+        .to_string()
 }
 
 #[cfg(test)]
@@ -145,6 +147,15 @@ mod tests {
             signed.authorization,
             "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
         );
+    }
+
+    #[test]
+    fn amz_date_now_is_utc_compact() {
+        let ts = amz_date_now();
+        assert_eq!(ts.len(), 16, "{ts}");
+        assert!(ts.ends_with('Z'), "{ts}");
+        assert_eq!(&ts[8..9], "T", "{ts}");
+        assert!(ts[..8].chars().all(|c| c.is_ascii_digit()), "{ts}");
     }
 
     #[test]
