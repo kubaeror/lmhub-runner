@@ -1,0 +1,65 @@
+name: Scheduled checks
+
+on:
+  schedule:
+    # Monthly models.dev snapshot-drift check.
+    - cron: "0 3 1 * *" # 03:00 UTC on the 1st of every month
+    # Weekly direct-dependency drift report.
+    - cron: "0 4 * * 1" # 04:00 UTC on Mondays
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  catalog-drift:
+    name: models.dev snapshot drift
+    if: github.event.schedule == '0 3 1 * *'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo run -p xtask -- gen-providers
+      - name: Detect changes
+        run: |
+          if [ -n "$(git status --porcelain --untracked-files=all -- crates/providers/src/known/known_providers.json)" ]; then
+            echo "::error::models.dev catalog drifted — regenerate with: cargo run -p xtask -- gen-providers"
+            git status --short --untracked-files=all -- crates/providers/src/known/known_providers.json
+            exit 1
+          fi
+
+  deps-outdated:
+    name: cargo outdated (direct deps)
+    if: github.event.schedule == '0 4 * * 1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Report-only: dependency bumps are deliberate, so a stale direct dep must
+    # not block PRs. Failing this scheduled job surfaces drift.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo install --locked cargo-outdated --version 0.19.0 --features vendored-openssl
+      # `cargo outdated --workspace` misses deps inherited via `workspace =
+      # true` in this workspace, so check each member as its own root.
+      - name: Check direct deps in every workspace member
+        run: |
+          status=0
+          for manifest in Cargo.toml crates/*/Cargo.toml xtask/Cargo.toml; do
+            echo "::group::cargo outdated ($manifest)"
+            cargo outdated --manifest-path "$manifest" --root-deps-only --exit-code 1 || status=1
+            echo "::endgroup::"
+          done
+          exit $status

@@ -16,13 +16,13 @@
 │watsonx.ai [no│  ←/→              focus pane                                       │              │
 │── ROUTED ──  │  ↑/↓              select                                           │              │
 │302.AI [no key│  Enter            connect / set key                                │──────────────┘
-│Abacus [no key│  Backspace        delete search char                               │nter = RUN · d┐
-│abliteration.a│  F                favorite provider                                │              │
-│above.dev [no │  m                multi-select models                              │              │
-│AgentRouter [n│  Space            toggle bulk                                      │              │
-│Agnes AI [no k│  C                clear bulk                                       │              │
-│ai& [no key]  └────────────────────────────────────────────────────────────────────┘              │
-│AI-ROUTER [no key]           │║│                                  ││                              │
-│AI/ML API [no key]           │↓│                                  ││                              │
+│50X [no key]  │  Backspace        delete search char                               │nter = RUN · d┐
+│Abacus [no key│  F                favorite provider                                │              │
+│AbliteratedLLM│  m                multi-select models                              │              │
+│abliteration.a│  Space            toggle bulk                                      │              │
+│above.dev [no │  C                clear bulk                                       │              │
+│Adaption [no k└────────────────────────────────────────────────────────────────────┘              │
+│Adzuki AI [no key]           │║│                                  ││                              │
+│AgentRouter [no key]         │↓│                                  ││                              │
 └─────────────────────────────┘ └──────────────────────────────────┘└──────────────────────────────┘
 [cmd: disabled]  type search providers  ←/→ focus pane  ↑/↓ select  Enter connect / set key  Backsp…

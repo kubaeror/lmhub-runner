@@ -3,7 +3,7 @@
 ┌ Providers ──────────────────┐ │GPT-4o                            ││model   gpt-4o                │
 │── NATIVE ──                 │↑│GPT-4o mini                       ││family  GPT                   │
 │Amazon Bedrock [no key]      │█│GPT-4.1                           │└──────────────────────────────┘
-│Anthropic [no key]           │█│                                  │┌ Reasoning (↑/↓ per model, ★=s┐
+│Anthropic [no key]           │║│                                  │┌ Reasoning (↑/↓ per model, ★=s┐
 │Azure [no key]               │║│                                  ││[off] [low] [high★]           │
 │Azure Cognitive Services [no │║│                                  │└──────────────────────────────┘
 │Cohere [no key]      ┌ Commands (type to filter, Esc closes) ──────────────┐prompts (d=set default┐
@@ -16,13 +16,13 @@
 │watsonx.ai [no key]  │                                                     │                      │
 │── ROUTED ──         │                                                     │                      │
 │302.AI [no key]      │                                                     │──────────────────────┘
-│Abacus [no key]      │                                                     │ompts (Enter = RUN · d┐
-│abliteration.ai [no k└─────────────────────────────────────────────────────┘                      │
-│above.dev [no key]           │║│                                  ││▶ refactor                    │
-│AgentRouter [no key]         │║│                                  ││                              │
-│Agnes AI [no key]            │║│                                  ││                              │
-│ai& [no key]                 │║│                                  ││                              │
-│AI-ROUTER [no key]           │║│                                  ││                              │
-│AI/ML API [no key]           │↓│                                  ││                              │
+│50X [no key]         │                                                     │ompts (Enter = RUN · d┐
+│Abacus [no key]      └─────────────────────────────────────────────────────┘                      │
+│AbliteratedLLM [no key]      │║│                                  ││▶ refactor                    │
+│abliteration.ai [no key]     │║│                                  ││                              │
+│above.dev [no key]           │║│                                  ││                              │
+│Adaption [no key]            │║│                                  ││                              │
+│Adzuki AI [no key]           │║│                                  ││                              │
+│AgentRouter [no key]         │↓│                                  ││                              │
 └─────────────────────────────┘ └──────────────────────────────────┘└──────────────────────────────┘
 [cmd: disabled]  type search providers  ←/→ focus pane  ↑/↓ select  Enter connect / set key  Backsp…
