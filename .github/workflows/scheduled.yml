@@ -63,3 +63,34 @@ jobs:
             echo "::endgroup::"
           done
           exit $status
+      # `cargo outdated` does not report every major bump (e.g. jsonwebtoken
+      # 11 -> 12). `cargo update --dry-run --verbose` names semver-pinned
+      # direct deps that are behind latest, so report those too.
+      - name: Detect major-version drift in direct deps
+        if: always()
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          cargo metadata --format-version 1 --no-deps > /tmp/metadata.json
+          cargo update --dry-run --verbose 2>&1 | tee /tmp/cargo-update.txt
+          python3 - <<'PY'
+          import json
+          import re
+          import sys
+
+          with open("/tmp/metadata.json") as f:
+              metadata = json.load(f)
+          direct = {d["name"] for p in metadata["packages"] for d in p["dependencies"]}
+
+          with open("/tmp/cargo-update.txt") as f:
+              text = f.read()
+
+          behind = []
+          for match in re.finditer(r"Unchanged (\S+) v\S+ \(available: v(\S+)\)", text):
+              if match.group(1) in direct:
+                  behind.append(f"{match.group(1)} -> {match.group(2)}")
+
+          if behind:
+              print("::error::direct dependencies behind latest: " + ", ".join(behind))
+              sys.exit(1)
+          PY
