@@ -87,12 +87,10 @@ pub fn scan_bytes(bytes: &[u8]) -> Option<SecretKind> {
             "sk-ant-" | "sk-proj-" | "sk-live-" | "sk-test-" | "sk-" => {
                 contains_key_prefixed_token(bytes, pattern)
             }
-            "AKIA" => contains_prefixed_run(bytes, pattern, 16, |byte| {
+            "AKIA" => contains_exact_token(bytes, pattern, 16, |byte| {
                 byte.is_ascii_uppercase() || byte.is_ascii_digit()
             }),
-            "ghp_" => {
-                contains_prefixed_run(bytes, pattern, 36, |byte| byte.is_ascii_alphanumeric())
-            }
+            "ghp_" => contains_exact_token(bytes, pattern, 36, |byte| byte.is_ascii_alphanumeric()),
             "xoxb-" => contains_slack_token(bytes),
             _ => contains_bytes(bytes, pattern.as_bytes()),
         };
@@ -103,14 +101,22 @@ pub fn scan_bytes(bytes: &[u8]) -> Option<SecretKind> {
     None
 }
 
-fn contains_prefixed_run(
+/// Match an exact token-length run and require a non-alphanumeric delimiter
+/// (or end-of-input) after it. For `AKIA`/`ghp_` the run stops at `-`/`_`, so
+/// `AKIA…-` and `ghp_…_` still match while a longer alphanumeric suffix does
+/// not.
+fn contains_exact_token(
     haystack: &[u8],
     prefix: &str,
     expected_len: usize,
     allowed: impl Fn(u8) -> bool,
 ) -> bool {
-    for_each_prefixed_run(haystack, prefix, |run| {
-        run.len() == expected_len && run.iter().copied().all(&allowed)
+    for_each_prefixed(haystack, prefix, |rest| {
+        let run_len = rest.iter().take_while(|byte| allowed(**byte)).count();
+        run_len == expected_len
+            && rest
+                .get(expected_len)
+                .is_none_or(|byte| !byte.is_ascii_alphanumeric())
     })
 }
 
@@ -129,18 +135,23 @@ fn for_each_prefixed_run(
     prefix: &str,
     mut check: impl FnMut(&[u8]) -> bool,
 ) -> bool {
+    for_each_prefixed(haystack, prefix, |rest| {
+        let run_len = rest
+            .iter()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(**byte, b'-' | b'_'))
+            .count();
+        check(&rest[..run_len])
+    })
+}
+
+fn for_each_prefixed(haystack: &[u8], prefix: &str, mut check: impl FnMut(&[u8]) -> bool) -> bool {
     let prefix = prefix.as_bytes();
     let mut offset = 0;
     while let Some(index) = find_bytes(&haystack[offset..], prefix) {
         let index = offset + index;
         let boundary = index == 0
             || !haystack[index - 1].is_ascii_alphanumeric() && haystack[index - 1] != b'_';
-        let rest = &haystack[index + prefix.len()..];
-        let run_len = rest
-            .iter()
-            .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(**byte, b'-' | b'_'))
-            .count();
-        if boundary && check(&rest[..run_len]) {
+        if boundary && check(&haystack[index + prefix.len()..]) {
             return true;
         }
         offset = index + prefix.len();
@@ -302,6 +313,14 @@ mod tests {
                 Some(SecretKind::ApiKey("AWS access-key")),
             ),
             (
+                concat!("AKIA", "IOSFODNN7EXAMPLE-"),
+                Some(SecretKind::ApiKey("AWS access-key")),
+            ),
+            (
+                concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789_"),
+                Some(SecretKind::ApiKey("GitHub")),
+            ),
+            (
                 concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789"),
                 Some(SecretKind::ApiKey("GitHub")),
             ),
@@ -395,6 +414,18 @@ mod tests {
 
         let err = scan_source_tar(&tar_path).unwrap_err();
         assert!(matches!(err, SecretScanError::Io { .. }), "{err}");
+    }
+
+    #[test]
+    fn credential_shaped_paths_with_delimiters_are_redacted() {
+        assert!(!safe_path_label(concat!("AKIA", "IOSFODNN7EXAMPLE-file.txt")));
+        assert!(!safe_path_label(
+            concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789_notes.txt")
+        ));
+        assert_eq!(
+            safe_label(concat!("AKIA", "IOSFODNN7EXAMPLE-file.txt")),
+            "<redacted path>"
+        );
     }
 
     #[test]

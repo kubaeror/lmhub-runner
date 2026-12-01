@@ -1062,7 +1062,7 @@ mod tests {
         assert!(!descendants.contains(&20), "unrelated UID process survived");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn process_alive_non_zombie(pid: u32) -> bool {
         std::fs::read_to_string(format!("/proc/{pid}/status"))
             .ok()
@@ -1070,7 +1070,7 @@ mod tests {
             .is_some_and(|status| !status.zombie)
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn process_sweep_kills_descendant_and_spares_decoy_when_root() {
         if effective_uid() != 0 || std::process::id() == 1 {

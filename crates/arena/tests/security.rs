@@ -692,7 +692,7 @@ async fn agent_commands_can_write_configured_home_and_tmpdir_when_root() {
 
 /// Root-only: the test/tooling entrypoint must not sweep sibling UID-1001
 /// children in the same test process.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn run_worker_with_root_does_not_sweep_sibling_uid_children_when_root() {
     if unsafe { libc::geteuid() } != 0 {
