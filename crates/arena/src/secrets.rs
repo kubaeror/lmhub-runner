@@ -83,16 +83,69 @@ pub fn scan_bytes(bytes: &[u8]) -> Option<SecretKind> {
         return Some(SecretKind::PrivateKey);
     }
     for (pattern, label) in KEY_PATTERNS {
-        let found = if pattern.starts_with("sk-") {
-            contains_key_prefixed_token(bytes, pattern)
-        } else {
-            contains_bytes(bytes, pattern.as_bytes())
+        let found = match *pattern {
+            "sk-ant-" | "sk-proj-" | "sk-live-" | "sk-test-" | "sk-" => {
+                contains_key_prefixed_token(bytes, pattern)
+            }
+            "AKIA" => contains_prefixed_run(bytes, pattern, 16, |byte| {
+                byte.is_ascii_uppercase() || byte.is_ascii_digit()
+            }),
+            "ghp_" => {
+                contains_prefixed_run(bytes, pattern, 36, |byte| byte.is_ascii_alphanumeric())
+            }
+            "xoxb-" => contains_slack_token(bytes),
+            _ => contains_bytes(bytes, pattern.as_bytes()),
         };
         if found {
             return Some(SecretKind::ApiKey(label));
         }
     }
     None
+}
+
+fn contains_prefixed_run(
+    haystack: &[u8],
+    prefix: &str,
+    minimum: usize,
+    allowed: impl Fn(u8) -> bool,
+) -> bool {
+    for_each_prefixed_run(haystack, prefix, |run| {
+        run.len() >= minimum && run[..minimum].iter().copied().all(&allowed)
+    })
+}
+
+fn contains_slack_token(haystack: &[u8]) -> bool {
+    for_each_prefixed_run(haystack, "xoxb-", |run| {
+        run.len() >= 20
+            && run.contains(&b'-')
+            && run
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+    })
+}
+
+fn for_each_prefixed_run(
+    haystack: &[u8],
+    prefix: &str,
+    mut check: impl FnMut(&[u8]) -> bool,
+) -> bool {
+    let prefix = prefix.as_bytes();
+    let mut offset = 0;
+    while let Some(index) = find_bytes(&haystack[offset..], prefix) {
+        let index = offset + index;
+        let boundary = index == 0
+            || !haystack[index - 1].is_ascii_alphanumeric() && haystack[index - 1] != b'_';
+        let rest = &haystack[index + prefix.len()..];
+        let run_len = rest
+            .iter()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(**byte, b'-' | b'_'))
+            .count();
+        if boundary && check(&rest[..run_len]) {
+            return true;
+        }
+        offset = index + prefix.len();
+    }
+    false
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -208,22 +261,7 @@ fn safe_label(path: &str) -> String {
 }
 
 fn safe_path_label(path: &str) -> bool {
-    if lmhub_core::redact::scrub(path) != path {
-        return false;
-    }
-    if PRIVATE_KEY_MARKERS
-        .iter()
-        .any(|marker| path.contains(marker))
-    {
-        return false;
-    }
-    !KEY_PATTERNS.iter().any(|(pattern, _)| {
-        if pattern.starts_with("sk-") {
-            contains_key_prefixed_token(path.as_bytes(), pattern)
-        } else {
-            path.contains(pattern)
-        }
-    })
+    scan_bytes(path.as_bytes()).is_none()
 }
 
 #[cfg(test)]
@@ -263,12 +301,18 @@ mod tests {
                 concat!("AKIA", "IOSFODNN7EXAMPLE"),
                 Some(SecretKind::ApiKey("AWS access-key")),
             ),
-            ("ghp_abcdef", Some(SecretKind::ApiKey("GitHub"))),
+            (
+                concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789"),
+                Some(SecretKind::ApiKey("GitHub")),
+            ),
             (
                 "github_pat_abc",
                 Some(SecretKind::ApiKey("GitHub fine-grained")),
             ),
-            ("xoxb-123-abc", Some(SecretKind::ApiKey("Slack bot"))),
+            (
+                concat!("xoxb-", "123456789012-123456789012-abcdefghijklmnopqrstuvwx"),
+                Some(SecretKind::ApiKey("Slack bot")),
+            ),
             (
                 "-----BEGIN PRIVATE KEY-----\nMIIE...",
                 Some(SecretKind::PrivateKey),
@@ -288,6 +332,12 @@ mod tests {
         ] {
             assert_eq!(scan_text(value), expected, "value {value:?}");
         }
+    }
+
+    #[test]
+    fn random_binary_assets_do_not_false_positive_on_unanchored_prefixes() {
+        let random = b"\x00\xff\x10AKIA12345\x00 panic-ghp_short\x00xoxb-123\x00\xfe";
+        assert_eq!(scan_bytes(random), None, "short/unanchored prefixes");
     }
 
     #[test]

@@ -297,6 +297,34 @@ async fn worker_waits_for_a_delayed_spec() {
 }
 
 #[tokio::test]
+async fn worker_parses_a_two_chunk_delayed_spec() {
+    let root = tempfile::tempdir().unwrap();
+    let spec_path = root.path().join("spec.json");
+    let bytes = serde_json::to_vec_pretty(&mock_spec("Two chunk spec copy.")).unwrap();
+    let split = bytes.len() / 2;
+    let (head, tail) = (bytes[..split].to_vec(), bytes[split..].to_vec());
+    let writer_path = spec_path.clone();
+    tokio::spawn(async move {
+        use std::io::Write as _;
+        std::fs::write(&writer_path, &head).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&writer_path)
+            .unwrap();
+        file.write_all(&tail).unwrap();
+        file.flush().unwrap();
+    });
+
+    run_worker_with_root(&spec_path, root.path()).await.unwrap();
+    assert!(!spec_path.exists(), "the complete spec must be unlinked");
+    assert!(root
+        .path()
+        .join("artifacts/export/public/result.json")
+        .is_file());
+}
+
+#[tokio::test]
 async fn source_tar_excludes_build_trees_env_symlinks_and_special_files() {
     let root = tempfile::tempdir().unwrap();
     let ws = root.path().join("workspace");

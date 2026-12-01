@@ -21,6 +21,7 @@ use lmhub_core::{
     StopReason, ToolCallRequest, Usage,
 };
 use lmhub_sandbox::{SandboxConfig, SandboxRuntime};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -101,8 +102,7 @@ pub async fn run_worker(spec_path: &Path) -> Result<(), WorkerError> {
 /// `run_worker_with_root` still only drops UID/GID when the effective user is
 /// root.
 pub async fn run_worker_with_root(spec_path: &Path, work_root: &Path) -> Result<(), WorkerError> {
-    wait_for_spec(spec_path, SPEC_WAIT_TIMEOUT).await?;
-    let spec = read_and_unlink_spec(spec_path)?;
+    let spec = read_spec_when_ready(spec_path, SPEC_WAIT_TIMEOUT).await?;
     // Defense in depth: the run token is not a provider/S3/DB secret, but if
     // an adapter ever echoes it the redaction engine now catches it too.
     lmhub_core::redact::register_extra(&spec.proxy.token);
@@ -209,7 +209,7 @@ pub async fn run_worker_with_root(spec_path: &Path, work_root: &Path) -> Result<
         return Err(WorkerError::Persistence(error.clone()));
     }
     if run_as_uid.is_some() {
-        kill_agent_processes(spec.agent_uid);
+        kill_agent_processes(spec.agent_uid).await;
         chown_tree(&layout.workspace, run_as_uid, run_as_gid);
     }
 
@@ -276,37 +276,51 @@ fn prepare_layout(work_root: &Path) -> Result<WorkerLayout, WorkerError> {
     })
 }
 
-/// Wait for the backend to finish copying the spec into the container. The
-/// archive copy is not atomic, so existence is the signal; the read happens
-/// only after the bounded wait.
-async fn wait_for_spec(path: &Path, timeout: Duration) -> Result<(), WorkerError> {
-    let started = Instant::now();
+/// Wait for the backend's archive copy to settle, then parse it. The copy is
+/// not atomic: the size must be stable across two polls before the first read,
+/// and a partial parse retries until the deadline. The spec is unlinked only
+/// after a successful parse.
+async fn read_spec_when_ready(path: &Path, timeout: Duration) -> Result<RunSpecFile, WorkerError> {
+    let deadline = Instant::now() + timeout;
+    let mut last_parse_error: Option<String> = None;
     loop {
-        if path.exists() {
-            return Ok(());
+        if let Ok(first) = std::fs::metadata(path) {
+            let first_len = first.len();
+            sleep(SPEC_POLL_INTERVAL).await;
+            if let Ok(second) = std::fs::metadata(path) {
+                if second.len() == first_len {
+                    let bytes = std::fs::read(path).map_err(|source| WorkerError::SpecRead {
+                        path: path.to_path_buf(),
+                        source,
+                    })?;
+                    match serde_json::from_slice::<RunSpecFile>(&bytes) {
+                        Ok(spec) => {
+                            std::fs::remove_file(path).map_err(|source| {
+                                WorkerError::SpecUnlink {
+                                    path: path.to_path_buf(),
+                                    source,
+                                }
+                            })?;
+                            return Ok(spec);
+                        }
+                        Err(error) => last_parse_error = Some(error.to_string()),
+                    }
+                }
+            }
         }
-        if started.elapsed() >= timeout {
-            return Err(WorkerError::SpecTimeout {
-                path: path.to_path_buf(),
-                waited_secs: timeout.as_secs(),
-            });
-        }
-        sleep(SPEC_POLL_INTERVAL.min(timeout)).await;
-    }
-}
 
-fn read_and_unlink_spec(path: &Path) -> Result<RunSpecFile, WorkerError> {
-    let bytes = std::fs::read(path).map_err(|source| WorkerError::SpecRead {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    // Unlink before parsing/validating: the run token must not outlive this
-    // read even when the spec is malformed.
-    std::fs::remove_file(path).map_err(|source| WorkerError::SpecUnlink {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    serde_json::from_slice(&bytes).map_err(|e| WorkerError::SpecJson(e.to_string()))
+        if Instant::now() >= deadline {
+            return match last_parse_error {
+                Some(error) => Err(WorkerError::SpecJson(error)),
+                None => Err(WorkerError::SpecTimeout {
+                    path: path.to_path_buf(),
+                    waited_secs: timeout.as_secs(),
+                }),
+            };
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        sleep(SPEC_POLL_INTERVAL.min(remaining.max(Duration::from_millis(1)))).await;
+    }
 }
 
 fn ensure_contained(root: &Path, candidate: &Path) -> Result<(), WorkerError> {
@@ -399,63 +413,148 @@ fn chown_tree(root: &Path, uid: Option<u32>, gid: Option<u32>) {
 #[cfg(not(unix))]
 fn chown_tree(_root: &Path, _uid: Option<u32>, _gid: Option<u32>) {}
 
-/// Best-effort kill of any process still running as the agent UID. This runs
-/// after the agent loop and before export/build so a daemonized command
-/// cannot race the exporter or keep mutating the workspace.
+/// One `/proc/<pid>/status` view needed by the sweep.
 #[cfg(unix)]
-fn kill_agent_processes(agent_uid: u32) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcStatus {
+    ppid: u32,
+    uid: u32,
+    zombie: bool,
+}
+
+#[cfg(unix)]
+fn parse_proc_status(status: &str) -> Option<ProcStatus> {
+    let mut ppid = None;
+    let mut uid = None;
+    let mut zombie = false;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("PPid:") {
+            ppid = rest.split_whitespace().next()?.parse().ok();
+        } else if let Some(rest) = line.strip_prefix("Uid:") {
+            uid = rest.split_whitespace().next()?.parse().ok();
+        } else if let Some(rest) = line.strip_prefix("State:") {
+            zombie = rest.trim_start().starts_with('Z');
+        }
+    }
+    Some(ProcStatus {
+        ppid: ppid?,
+        uid: uid?,
+        zombie,
+    })
+}
+
+#[cfg(unix)]
+fn read_proc_table() -> Option<HashMap<u32, ProcStatus>> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut table = HashMap::new();
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if let Ok(status) = std::fs::read_to_string(entry.path().join("status")) {
+            if let Some(parsed) = parse_proc_status(&status) {
+                table.insert(pid, parsed);
+            }
+        }
+    }
+    Some(table)
+}
+
+/// PIDs below `root` in the parent/child graph.
+#[cfg(unix)]
+fn descendant_pids(root: u32, table: &HashMap<u32, ProcStatus>) -> HashSet<u32> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (pid, status) in table {
+        children.entry(status.ppid).or_default().push(*pid);
+    }
+    let mut descendants = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(parent) = stack.pop() {
+        if let Some(kids) = children.get(&parent) {
+            for kid in kids {
+                if *kid != root && descendants.insert(*kid) {
+                    stack.push(*kid);
+                }
+            }
+        }
+    }
+    descendants
+}
+
+/// Best-effort kill of descendants of THIS worker running as the agent UID.
+///
+/// On a host, unrelated UID-1001 processes must survive; only the worker's
+/// own descendant tree is eligible. In the production container the worker is
+/// PID 1, so daemonized/reparented agent commands still fall inside that tree.
+/// After SIGKILL, rescan for up to two seconds before chown/export.
+#[cfg(unix)]
+async fn kill_agent_processes(agent_uid: u32) {
     if effective_uid() != 0 {
         return;
     }
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        tracing::warn!("cannot scan /proc to terminate agent processes");
-        return;
-    };
-    let self_pid = std::process::id();
-    let mut killed = 0u32;
+    let worker_pid = std::process::id();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut killed: HashSet<u32> = HashSet::new();
     let mut failed = 0u32;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let Ok(pid) = name.parse::<u32>() else {
-            continue;
+
+    loop {
+        let Some(table) = read_proc_table() else {
+            tracing::warn!("cannot scan /proc to terminate agent processes");
+            return;
         };
-        if pid == self_pid {
-            continue;
+        let descendants = descendant_pids(worker_pid, &table);
+        let targets: Vec<u32> = descendants
+            .into_iter()
+            .filter(|pid| {
+                table
+                    .get(pid)
+                    .is_some_and(|status| status.uid == agent_uid && !status.zombie)
+            })
+            .collect();
+        if targets.is_empty() {
+            break;
         }
-        let status = match std::fs::read_to_string(entry.path().join("status")) {
-            Ok(status) => status,
-            Err(_) => continue,
-        };
-        if proc_status_uid(&status) != Some(agent_uid) {
-            continue;
+        for pid in targets {
+            let Ok(pid_i32) = i32::try_from(pid) else {
+                continue;
+            };
+            let rc = unsafe { libc::kill(pid_i32, libc::SIGKILL) };
+            if rc == 0 {
+                killed.insert(pid);
+            } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                failed = failed.saturating_add(1);
+            }
         }
-        let rc = unsafe { libc::kill(i32::try_from(pid).unwrap_or(i32::MAX), libc::SIGKILL) };
-        if rc == 0 {
-            killed = killed.saturating_add(1);
-        } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-            failed = failed.saturating_add(1);
+        if Instant::now() >= deadline {
+            break;
         }
+        sleep(Duration::from_millis(50)).await;
     }
+
+    let remaining = read_proc_table()
+        .map(|table| {
+            let descendants = descendant_pids(worker_pid, &table);
+            descendants
+                .into_iter()
+                .filter(|pid| {
+                    table
+                        .get(pid)
+                        .is_some_and(|status| status.uid == agent_uid && !status.zombie)
+                })
+                .count()
+        })
+        .unwrap_or(0);
     tracing::warn!(
         agent_uid,
-        killed,
+        killed = killed.len(),
         failed,
-        "swept remaining agent-owned processes before export"
+        remaining,
+        "swept worker-descendant agent processes before export"
     );
 }
 
 #[cfg(not(unix))]
-fn kill_agent_processes(_agent_uid: u32) {}
-
-/// Real UID from `/proc/<pid>/status` (`Uid:\t<real>\t<effective>...`).
-fn proc_status_uid(status: &str) -> Option<u32> {
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            return rest.split_whitespace().next()?.parse().ok();
-        }
-    }
-    None
-}
+async fn kill_agent_processes(_agent_uid: u32) {}
 
 fn spawn_shutdown_listener(cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -811,7 +910,7 @@ mod tests {
     async fn spec_wait_times_out_clearly() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing-spec.json");
-        let err = wait_for_spec(&path, Duration::from_millis(50))
+        let err = read_spec_when_ready(&path, Duration::from_millis(50))
             .await
             .unwrap_err();
         assert!(matches!(err, WorkerError::SpecTimeout { .. }), "{err}");
@@ -830,21 +929,164 @@ mod tests {
         assert!(err.to_string().contains("must run as root"), "{err}");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn proc_status_uid_parses_the_real_uid() {
-        let status = "Name:\tpython3\nUid:\t1001\t1001\t1001\t1001\nGid:\t1001\t1001\t1001\t1001\n";
-        assert_eq!(proc_status_uid(status), Some(1001));
-        assert_eq!(proc_status_uid("Name:\tpython3\n"), None);
+    fn proc_status_parses_parent_uid_and_zombie() {
+        let status = "Name:\tpython3\nState:\tS (sleeping)\nPPid:\t42\nUid:\t1001\t1001\t1001\t1001\nGid:\t1001\t1001\t1001\t1001\n";
+        assert_eq!(
+            parse_proc_status(status),
+            Some(ProcStatus {
+                ppid: 42,
+                uid: 1001,
+                zombie: false,
+            })
+        );
+        let zombie = "Name:\tpython3\nState:\tZ (zombie)\nPPid:\t1\nUid:\t1001\t1001\t1001\t1001\n";
+        assert_eq!(
+            parse_proc_status(zombie),
+            Some(ProcStatus {
+                ppid: 1,
+                uid: 1001,
+                zombie: true,
+            })
+        );
+        assert_eq!(parse_proc_status("Name:\tpython3\n"), None);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn spec_is_unlinked_before_the_agent_starts() {
+    fn descendants_are_scoped_to_the_worker_tree() {
+        let table = HashMap::from([
+            (
+                1,
+                ProcStatus {
+                    ppid: 0,
+                    uid: 0,
+                    zombie: false,
+                },
+            ),
+            (
+                10,
+                ProcStatus {
+                    ppid: 1,
+                    uid: 0,
+                    zombie: false,
+                },
+            ),
+            (
+                11,
+                ProcStatus {
+                    ppid: 1,
+                    uid: 1001,
+                    zombie: false,
+                },
+            ),
+            (
+                12,
+                ProcStatus {
+                    ppid: 11,
+                    uid: 1001,
+                    zombie: false,
+                },
+            ),
+            (
+                20,
+                ProcStatus {
+                    ppid: 2,
+                    uid: 1001,
+                    zombie: false,
+                },
+            ),
+        ]);
+        let descendants = descendant_pids(1, &table);
+        assert_eq!(descendants, HashSet::from([10, 11, 12]));
+        assert!(!descendants.contains(&20), "unrelated UID process survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_sweep_spares_non_descendant_uid_decoy_when_root() {
+        if effective_uid() != 0 || std::process::id() == 1 {
+            return;
+        }
+        // If the test process is a child subreaper, the double-forked decoy
+        // would reparent back to us and become a legitimate descendant.
+        let mut subreaper = 0i32;
+        let rc = unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut subreaper as *mut i32) };
+        if rc == 0 && subreaper != 0 {
+            return;
+        }
+        let probe = std::process::Command::new("python3")
+            .arg("--version")
+            .output();
+        if probe.map(|p| !p.status.success()).unwrap_or(true) {
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let pidfile = dir.path().join("decoy.pid");
+        let script = format!(
+            "import os,time\npid=os.fork()\nif pid==0:\n    open({:?},'w').write(str(os.getpid()))\n    time.sleep(60)\nelse:\n    os._exit(0)\n",
+            pidfile.to_string_lossy()
+        );
+        let mut cmd = std::process::Command::new("python3");
+        cmd.arg("-c").arg(script);
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setgid(1001) != 0 || libc::setuid(1001) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let status = cmd.status().unwrap();
+        assert!(status.success(), "decoy launcher failed");
+
+        let mut decoy = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    decoy = Some(pid);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let decoy = decoy.expect("decoy pid file");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        kill_agent_processes(1001).await;
+        let alive = unsafe { libc::kill(decoy as i32, 0) } == 0;
+        unsafe {
+            libc::kill(decoy as i32, libc::SIGKILL);
+        }
+        assert!(
+            alive,
+            "a UID-1001 process outside the worker tree must survive the sweep"
+        );
+    }
+
+    #[tokio::test]
+    async fn spec_is_unlinked_only_after_a_successful_parse() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spec.json");
         std::fs::write(&path, serde_json::to_vec(&spec()).unwrap()).unwrap();
-        let parsed = read_and_unlink_spec(&path).unwrap();
+        let parsed = read_spec_when_ready(&path, Duration::from_secs(5))
+            .await
+            .unwrap();
         assert_eq!(parsed.internal_run_id, "internal");
-        assert!(!path.exists(), "spec must be unlinked on read");
+        assert!(!path.exists(), "spec must be unlinked after parsing");
+
+        let bad = dir.path().join("bad-spec.json");
+        std::fs::write(&bad, b"{not-json").unwrap();
+        let err = read_spec_when_ready(&bad, Duration::from_millis(150))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WorkerError::SpecJson(_)), "{err}");
+        assert!(bad.exists(), "a partial/invalid spec must not be unlinked");
     }
 
     #[test]
