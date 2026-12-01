@@ -53,6 +53,10 @@ const EXCLUDED_DIRS: &[&str] = &[
     ".git",
     ".turbo",
     ".pnpm-store",
+    // Sandbox HOME/TMPDIR fallbacks: commands may leave capture/output files
+    // there, and they are not task source.
+    ".home",
+    ".tmp",
 ];
 
 /// One source file recorded in `artifact-manifest.json`.
@@ -405,10 +409,11 @@ fn write_source_archive_inner(
     let mut written_total = 0u64;
 
     for planned in files {
-        let data = std::fs::read(&planned.absolute).map_err(|source| ExportError::Io {
-            path: planned.absolute.clone(),
-            source,
-        })?;
+        let Some(data) = read_source_file_nofollow(&planned.absolute)? else {
+            // The path changed to a symlink/non-regular file between
+            // enumeration and read: skip it rather than follow it.
+            continue;
+        };
         written_total = written_total.saturating_add(data.len() as u64);
         if written_total > max_bytes {
             return Err(ExportError::SourceTooLarge {
@@ -462,6 +467,75 @@ struct PlannedSourceFile {
     size: u64,
 }
 
+/// Open a source file without following symlinks, then fstat it before
+/// reading. A path that becomes a symlink/FIFO/socket between enumeration and
+/// read is skipped safely instead of leaking its target or blocking.
+fn read_source_file_nofollow(path: &Path) -> Result<Option<Vec<u8>>, ExportError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(source)
+                if matches!(
+                    source.raw_os_error(),
+                    Some(libc::ELOOP) | Some(libc::ENOTDIR) | Some(libc::ENXIO)
+                ) =>
+            {
+                tracing::warn!(
+                    path = %path.display(),
+                    "source path changed to a symlink/special file during export; skipping"
+                );
+                return Ok(None);
+            }
+            Err(source) => {
+                return Err(ExportError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            }
+        };
+        let metadata = file.metadata().map_err(|source| ExportError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if !metadata.is_file() {
+            tracing::warn!(
+                path = %path.display(),
+                "source path changed to a non-regular file during export; skipping"
+            );
+            return Ok(None);
+        }
+        let mut data = Vec::new();
+        let mut file = file;
+        file.read_to_end(&mut data)
+            .map_err(|source| ExportError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        Ok(Some(data))
+    }
+    #[cfg(not(unix))]
+    {
+        let metadata = std::fs::symlink_metadata(path).map_err(|source| ExportError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        let data = std::fs::read(path).map_err(|source| ExportError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(Some(data))
+    }
+}
+
 fn collect_source_files(workspace: &Path) -> Result<Vec<PlannedSourceFile>, ExportError> {
     let root = workspace.canonicalize().map_err(|source| ExportError::Io {
         path: workspace.to_path_buf(),
@@ -495,7 +569,7 @@ fn collect_source_files(workspace: &Path) -> Result<Vec<PlannedSourceFile>, Expo
                 continue;
             }
             if file_type.is_dir() {
-                if EXCLUDED_DIRS.contains(&name.as_str()) {
+                if EXCLUDED_DIRS.contains(&name.as_str()) || name.starts_with(".env") {
                     continue;
                 }
                 let relative = relative_dir.join(&name);
@@ -618,7 +692,9 @@ pub fn validate_preview_tar(
             return Err(PreviewError::SpecialEntry(name));
         }
         if entry_type.is_file() {
-            let copied = std::io::copy(&mut entry, &mut std::io::sink())
+            let remaining = max_bytes.saturating_sub(total_bytes);
+            let mut limited = (&mut entry).take(remaining.saturating_add(1));
+            let copied = std::io::copy(&mut limited, &mut std::io::sink())
                 .map_err(|e| PreviewError::Io(e.to_string()))?;
             total_bytes = total_bytes.saturating_add(copied);
             if total_bytes > max_bytes {
@@ -679,10 +755,12 @@ pub fn package_export(request: &ExportRequest<'_>) -> Result<ExportReport, Expor
     let statistics_bytes = read_required(&statistics_path)?;
     let stats: StatisticsDocument = serde_json::from_slice(&statistics_bytes)
         .map_err(|e| ExportError::InvalidStatistics(e.to_string()))?;
+    let started_at = stats.started_at.clone();
     let finished_at = stats
         .finished_at
-        .clone()
+        .as_deref()
         .ok_or_else(|| ExportError::InvalidStatistics("finishedAt is missing".into()))?;
+    let finished_at = clamp_finished_at(&started_at, finished_at);
 
     let events_path = request.agent_run_dir.join("events.jsonl");
     let events_bytes = read_required(&events_path)?;
@@ -763,6 +841,7 @@ pub fn package_export(request: &ExportRequest<'_>) -> Result<ExportReport, Expor
         request.model.id.clone(),
         request.spec.task.id.clone(),
     );
+    context.started_at = started_at;
     context.finished_at = finished_at;
     context.max_turns = request.spec.limits.max_turns as u64;
     context.queue_ms = 0;
@@ -791,6 +870,28 @@ pub fn package_export(request: &ExportRequest<'_>) -> Result<ExportReport, Expor
         manifest,
         result,
     })
+}
+
+/// Never publish an inverted interval. A backwards wall-clock jump clamps the
+/// finish to the start and emits a warning; the agent's own duration is
+/// already clamped to zero, so Phase 0 keeps the arithmetic invariant.
+fn clamp_finished_at(started_at: &str, finished_at: &str) -> String {
+    let Ok(started) = started_at.parse::<jiff::Timestamp>() else {
+        return finished_at.to_string();
+    };
+    let Ok(finished) = finished_at.parse::<jiff::Timestamp>() else {
+        return finished_at.to_string();
+    };
+    if finished < started {
+        tracing::warn!(
+            started_at,
+            finished_at,
+            "worker wall clock moved backwards; clamping finishedAt to startedAt"
+        );
+        started_at.to_string()
+    } else {
+        finished_at.to_string()
+    }
 }
 
 /// Remove a failed export tree so no later uploader can pick up a partial
@@ -1089,10 +1190,16 @@ mod tests {
         std::fs::create_dir_all(ws.join("src")).unwrap();
         std::fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
         std::fs::create_dir_all(ws.join(".next")).unwrap();
+        std::fs::create_dir_all(ws.join(".home")).unwrap();
+        std::fs::create_dir_all(ws.join(".tmp")).unwrap();
+        std::fs::create_dir_all(ws.join(".env.d")).unwrap();
         std::fs::write(ws.join("src/main.ts"), "export {}").unwrap();
         std::fs::write(ws.join("package.json"), "{}").unwrap();
         std::fs::write(ws.join("node_modules/pkg/index.js"), "x").unwrap();
         std::fs::write(ws.join(".next/build.js"), "x").unwrap();
+        std::fs::write(ws.join(".home/capture"), "x").unwrap();
+        std::fs::write(ws.join(".tmp/capture"), "x").unwrap();
+        std::fs::write(ws.join(".env.d/secret"), "x").unwrap();
         std::fs::write(ws.join(".env"), "SECRET=1").unwrap();
         std::fs::write(ws.join(".env.local"), "SECRET=2").unwrap();
         #[cfg(unix)]
@@ -1193,6 +1300,57 @@ mod tests {
             validate_preview_tar(&source, DEFAULT_PREVIEW_MAX_BYTES),
             Err(PreviewError::SourceFile(_))
         ));
+    }
+
+    #[test]
+    fn preview_validation_rejects_large_entry_before_copying_it_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let bomb = dir.path().join("bomb.tar.gz");
+        let zeros = vec![0u8; 2 * 1024 * 1024];
+        write_gzip_tar(&bomb, &[("index.html", &zeros)]);
+        let err = validate_preview_tar(&bomb, 1024).unwrap_err();
+        match err {
+            PreviewError::TooLarge {
+                total_bytes,
+                max_bytes,
+            } => {
+                assert!(total_bytes > max_bytes);
+                assert_eq!(total_bytes, 1025, "must stop at cap + 1 byte");
+            }
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_read_skips_a_symlink_swapped_after_enumeration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.ts");
+        std::fs::write(&path, "export {}").unwrap();
+        assert!(read_source_file_nofollow(&path).unwrap().is_some());
+
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", &path).unwrap();
+        assert!(
+            read_source_file_nofollow(&path).unwrap().is_none(),
+            "a symlink replacement must be skipped, never followed"
+        );
+    }
+
+    #[test]
+    fn backwards_wall_clock_finish_is_clamped_to_start() {
+        assert_eq!(
+            clamp_finished_at("2026-12-01T12:00:01.000Z", "2026-12-01T12:00:00.000Z"),
+            "2026-12-01T12:00:01.000Z"
+        );
+        assert_eq!(
+            clamp_finished_at("2026-12-01T12:00:00.000Z", "2026-12-01T12:00:01.000Z"),
+            "2026-12-01T12:00:01.000Z"
+        );
+        assert_eq!(
+            clamp_finished_at("bad", "2026-12-01T12:00:01.000Z"),
+            "2026-12-01T12:00:01.000Z"
+        );
     }
 
     #[test]

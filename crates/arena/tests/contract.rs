@@ -61,6 +61,7 @@ fn fixture_context() -> ResultContext {
         model: "gpt-5.5".into(),
         model_id: "gpt-5.5".into(),
         scenario: "website".into(),
+        started_at: "2026-12-01T12:00:00.000Z".into(),
         finished_at: "2026-12-01T12:06:00.000Z".into(),
         max_turns: 30,
         queue_ms: 1_200,

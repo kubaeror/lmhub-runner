@@ -237,6 +237,11 @@ pub struct SandboxConfig {
     pub run_as_uid: Option<u32>,
     /// Drop the child to this GID before exec (worker mode).
     pub run_as_gid: Option<u32>,
+    /// Absolute HOME for command children. `None` uses `<workspace>/.home`.
+    /// The worker passes an agent-owned path outside the source tree.
+    pub home_dir: Option<PathBuf>,
+    /// Absolute TMPDIR for command children. `None` uses `<workspace>/.tmp`.
+    pub tmp_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -285,6 +290,16 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn absolute_config_dir(path: &Path, field: &'static str) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(CoreError::Sandbox(format!(
+            "SandboxConfig.{field} must be absolute: {}",
+            path.display()
+        )));
+    }
+    Ok(path.to_path_buf())
+}
+
 /// One retained command capture. Capture files live in the run's `.tmp`
 /// directory, so they die with the run — retention is just bookkeeping.
 #[derive(Debug, Clone)]
@@ -306,13 +321,21 @@ pub struct ToolRuntime {
 }
 
 impl ToolRuntime {
-    /// Create the runtime for one run. Hidden `.home` / `.tmp` dirs live
-    /// inside the workspace so child processes get writable HOME/TMPDIR
-    /// without touching the real user home.
+    /// Create the runtime for one run. Without explicit `home_dir`/`tmp_dir`
+    /// in the config, hidden `.home` / `.tmp` dirs live inside the workspace
+    /// so child processes get writable HOME/TMPDIR without touching the real
+    /// user home. The worker passes explicit paths outside the workspace so
+    /// they can be chowned to the agent user before commands run.
     pub fn create(workspace_root: &std::path::Path, config: SandboxConfig) -> Result<Self> {
         let jail = PathJail::create(workspace_root)?;
-        let home_dir = jail.root().join(".home");
-        let tmp_dir = jail.root().join(".tmp");
+        let home_dir = match &config.home_dir {
+            Some(path) => absolute_config_dir(path, "home_dir")?,
+            None => jail.root().join(".home"),
+        };
+        let tmp_dir = match &config.tmp_dir {
+            Some(path) => absolute_config_dir(path, "tmp_dir")?,
+            None => jail.root().join(".tmp"),
+        };
         std::fs::create_dir_all(&home_dir)?;
         std::fs::create_dir_all(&tmp_dir)?;
         Ok(Self {
@@ -1590,6 +1613,8 @@ mod tests {
                 walk_max_entries: 10_000,
                 run_as_uid: None,
                 run_as_gid: None,
+                home_dir: None,
+                tmp_dir: None,
             },
         )
         .unwrap();
@@ -1657,6 +1682,8 @@ mod tests {
                 walk_max_entries: 10_000,
                 run_as_uid: None,
                 run_as_gid: None,
+                home_dir: None,
+                tmp_dir: None,
             },
         )
         .unwrap();
@@ -1901,6 +1928,8 @@ mod tests {
                 walk_max_entries: 2,
                 run_as_uid: None,
                 run_as_gid: None,
+                home_dir: None,
+                tmp_dir: None,
             },
         )
         .unwrap();

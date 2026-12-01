@@ -275,6 +275,28 @@ async fn mock_worker_writes_the_exact_private_public_preview_layout() {
 }
 
 #[tokio::test]
+async fn worker_waits_for_a_delayed_spec() {
+    let root = tempfile::tempdir().unwrap();
+    let spec_path = root.path().join("spec.json");
+    let bytes = serde_json::to_vec_pretty(&mock_spec("Delayed spec copy.")).unwrap();
+    let writer_path = spec_path.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        std::fs::write(&writer_path, bytes).unwrap();
+    });
+
+    run_worker_with_root(&spec_path, root.path()).await.unwrap();
+    assert!(
+        !spec_path.exists(),
+        "the worker must unlink the spec before the agent sees it"
+    );
+    assert!(root
+        .path()
+        .join("artifacts/export/public/result.json")
+        .is_file());
+}
+
+#[tokio::test]
 async fn source_tar_excludes_build_trees_env_symlinks_and_special_files() {
     let root = tempfile::tempdir().unwrap();
     let ws = root.path().join("workspace");
@@ -287,6 +309,9 @@ async fn source_tar_excludes_build_trees_env_symlinks_and_special_files() {
         ".git",
         ".turbo",
         ".pnpm-store",
+        ".home",
+        ".tmp",
+        ".env.d",
     ] {
         std::fs::create_dir_all(ws.join(dir)).unwrap();
     }
@@ -301,6 +326,9 @@ async fn source_tar_excludes_build_trees_env_symlinks_and_special_files() {
     std::fs::write(ws.join(".git/config"), "x").unwrap();
     std::fs::write(ws.join(".turbo/cache"), "x").unwrap();
     std::fs::write(ws.join(".pnpm-store/index"), "x").unwrap();
+    std::fs::write(ws.join(".home/capture"), "x").unwrap();
+    std::fs::write(ws.join(".tmp/command.out"), "x").unwrap();
+    std::fs::write(ws.join(".env.d/secret"), "x").unwrap();
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(ws.join("src/main.ts"), ws.join("link.ts")).unwrap();
@@ -548,6 +576,8 @@ async fn agent_commands_cannot_write_artifacts_when_root() {
             walk_max_entries: 100,
             run_as_uid: Some(1001),
             run_as_gid: Some(1001),
+            home_dir: None,
+            tmp_dir: None,
         },
     )
     .unwrap();
@@ -562,4 +592,72 @@ async fn agent_commands_cannot_write_artifacts_when_root() {
         out.summary
     );
     assert!(!escape.exists(), "artifact escape file exists");
+}
+
+/// Root-only positive test: explicit HOME/TMPDIR passed outside the workspace
+/// must be writable by the dropped agent user.
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_commands_can_write_configured_home_and_tmpdir_when_root() {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let probe = std::process::Command::new("python3")
+        .arg("--version")
+        .output();
+    if probe.map(|p| !p.status.success()).unwrap_or(true) {
+        return;
+    }
+
+    use lmhub_sandbox::{SandboxConfig, SandboxRuntime, ToolRuntime};
+    use std::os::unix::fs::{chown, PermissionsExt};
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ws = root.path().join("workspace");
+    let home = root.path().join(".home");
+    let tmp = root.path().join("tmp");
+    for dir in [&ws, &home, &tmp] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o777)).unwrap();
+    for dir in [&home, &tmp] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        chown(dir, Some(1001), Some(1001)).unwrap();
+    }
+
+    let rt = ToolRuntime::create(
+        &ws,
+        SandboxConfig {
+            allowed_commands: vec!["python3".into()],
+            command_timeout: Duration::from_secs(10),
+            read_file_max_bytes: 4096,
+            write_file_max_bytes: 4096,
+            runtime: SandboxRuntime::Legacy,
+            allow_legacy_commands: true,
+            walk_max_depth: 4,
+            walk_max_entries: 100,
+            run_as_uid: Some(1001),
+            run_as_gid: Some(1001),
+            home_dir: Some(home.clone()),
+            tmp_dir: Some(tmp.clone()),
+        },
+    )
+    .unwrap();
+    let out = rt
+        .execute(
+            "run_command",
+            &json!({
+                "argv": [
+                    "python3",
+                    "-c",
+                    "import os; open(os.path.join(os.environ['HOME'], 'home.txt'), 'w').write('ok'); open(os.path.join(os.environ['TMPDIR'], 'tmp.txt'), 'w').write('ok')"
+                ]
+            }),
+        )
+        .await;
+    assert!(out.success, "{}", out.summary);
+    assert!(home.join("home.txt").is_file());
+    assert!(tmp.join("tmp.txt").is_file());
 }

@@ -555,6 +555,8 @@ fn build_agent_spec(state: &State, run_id: u64) -> Option<lmhub_agent::RunSpec> 
             walk_max_entries: state.config.walk_max_entries as usize,
             run_as_uid: None,
             run_as_gid: None,
+            home_dir: None,
+            tmp_dir: None,
         },
     })
 }

@@ -25,14 +25,26 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::{sleep, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Directory used by the production container. Tests pass an explicit root.
 pub const DEFAULT_WORK_ROOT: &str = "/work";
+/// How long the worker waits for the backend's spec archive copy.
+pub const SPEC_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Spec polling granularity.
+pub const SPEC_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Terminal failures of the worker pipeline. Messages are safe to print.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
+    #[error(
+        "arena worker must run as root (geteuid() = {euid}); use \
+         run_worker_with_root for tests only"
+    )]
+    RequiresRoot { euid: u32 },
+    #[error("worker spec {path} did not appear within {waited_secs}s")]
+    SpecTimeout { path: PathBuf, waited_secs: u64 },
     #[error("cannot read worker spec {path}: {source}")]
     SpecRead {
         path: PathBuf,
@@ -71,12 +83,25 @@ pub enum WorkerError {
 }
 
 /// Run the production worker (`/work` root).
+///
+/// Production containers run the worker as root so it can unlink the spec,
+/// chown the agent workspace/HOME/TMPDIR and drop agent commands to the
+/// spec's UID/GID. Refusing a non-root invocation is fail-closed: otherwise
+/// the worker would silently run untrusted commands as its own user.
 pub async fn run_worker(spec_path: &Path) -> Result<(), WorkerError> {
+    let euid = effective_uid();
+    if euid != 0 {
+        return Err(WorkerError::RequiresRoot { euid });
+    }
     run_worker_with_root(spec_path, Path::new(DEFAULT_WORK_ROOT)).await
 }
 
-/// Run the worker against an explicit root. Exposed for tests and tooling.
+/// Run the worker against an explicit root. This is the **test/tooling**
+/// entrypoint and intentionally bypasses the production root requirement;
+/// `run_worker_with_root` still only drops UID/GID when the effective user is
+/// root.
 pub async fn run_worker_with_root(spec_path: &Path, work_root: &Path) -> Result<(), WorkerError> {
+    wait_for_spec(spec_path, SPEC_WAIT_TIMEOUT).await?;
     let spec = read_and_unlink_spec(spec_path)?;
     // Defense in depth: the run token is not a provider/S3/DB secret, but if
     // an adapter ever echoes it the redaction engine now catches it too.
@@ -112,13 +137,18 @@ pub async fn run_worker_with_root(spec_path: &Path, work_root: &Path) -> Result<
     let layout = prepare_layout(&work_root)?;
     ensure_contained(&work_root, &layout.agent_dir)?;
     ensure_contained(&work_root, &layout.workspace)?;
+    ensure_contained(&work_root, &layout.home_dir)?;
+    ensure_contained(&work_root, &layout.tmp_dir)?;
     ensure_contained(&work_root, &layout.export_root)?;
 
     let (run_as_uid, run_as_gid) = agent_identity(&spec);
     if run_as_uid.is_some() {
-        // Agent commands need a writable workspace. File-tool writes go
-        // through the worker process (root), so re-chown after the run too.
+        // Agent commands need a writable workspace, HOME and TMPDIR. File-tool
+        // writes go through the worker process (root), so re-chown the
+        // workspace after the run too.
         chown_tree(&layout.workspace, run_as_uid, run_as_gid);
+        chown_tree(&layout.home_dir, run_as_uid, run_as_gid);
+        chown_tree(&layout.tmp_dir, run_as_uid, run_as_gid);
     }
 
     let sandbox = SandboxConfig {
@@ -132,6 +162,8 @@ pub async fn run_worker_with_root(spec_path: &Path, work_root: &Path) -> Result<
         walk_max_entries: spec.sandbox.walk_max_entries as usize,
         run_as_uid,
         run_as_gid,
+        home_dir: Some(layout.home_dir.clone()),
+        tmp_dir: Some(layout.tmp_dir.clone()),
     };
 
     let cancel = CancellationToken::new();
@@ -177,6 +209,7 @@ pub async fn run_worker_with_root(spec_path: &Path, work_root: &Path) -> Result<
         return Err(WorkerError::Persistence(error.clone()));
     }
     if run_as_uid.is_some() {
+        kill_agent_processes(spec.agent_uid);
         chown_tree(&layout.workspace, run_as_uid, run_as_gid);
     }
 
@@ -201,6 +234,8 @@ pub async fn run_worker_with_root(spec_path: &Path, work_root: &Path) -> Result<
 struct WorkerLayout {
     agent_dir: PathBuf,
     workspace: PathBuf,
+    home_dir: PathBuf,
+    tmp_dir: PathBuf,
     export_root: PathBuf,
 }
 
@@ -217,19 +252,47 @@ fn prepare_layout(work_root: &Path) -> Result<WorkerLayout, WorkerError> {
 
     let workspace = work_root.join("workspace");
     create_dir(&workspace)?;
+    let home_dir = work_root.join(".home");
+    let tmp_dir = work_root.join("tmp");
+    create_dir(&home_dir)?;
+    create_dir(&tmp_dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         // The agent user must be able to reach its workspace, but not the
         // sibling artifacts directory (0700).
         let _ = std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o755));
+        for dir in [&home_dir, &tmp_dir] {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
 
     Ok(WorkerLayout {
         agent_dir,
         workspace,
+        home_dir,
+        tmp_dir,
         export_root,
     })
+}
+
+/// Wait for the backend to finish copying the spec into the container. The
+/// archive copy is not atomic, so existence is the signal; the read happens
+/// only after the bounded wait.
+async fn wait_for_spec(path: &Path, timeout: Duration) -> Result<(), WorkerError> {
+    let started = Instant::now();
+    loop {
+        if path.exists() {
+            return Ok(());
+        }
+        if started.elapsed() >= timeout {
+            return Err(WorkerError::SpecTimeout {
+                path: path.to_path_buf(),
+                waited_secs: timeout.as_secs(),
+            });
+        }
+        sleep(SPEC_POLL_INTERVAL.min(timeout)).await;
+    }
 }
 
 fn read_and_unlink_spec(path: &Path) -> Result<RunSpecFile, WorkerError> {
@@ -335,6 +398,64 @@ fn chown_tree(root: &Path, uid: Option<u32>, gid: Option<u32>) {
 
 #[cfg(not(unix))]
 fn chown_tree(_root: &Path, _uid: Option<u32>, _gid: Option<u32>) {}
+
+/// Best-effort kill of any process still running as the agent UID. This runs
+/// after the agent loop and before export/build so a daemonized command
+/// cannot race the exporter or keep mutating the workspace.
+#[cfg(unix)]
+fn kill_agent_processes(agent_uid: u32) {
+    if effective_uid() != 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        tracing::warn!("cannot scan /proc to terminate agent processes");
+        return;
+    };
+    let self_pid = std::process::id();
+    let mut killed = 0u32;
+    let mut failed = 0u32;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let status = match std::fs::read_to_string(entry.path().join("status")) {
+            Ok(status) => status,
+            Err(_) => continue,
+        };
+        if proc_status_uid(&status) != Some(agent_uid) {
+            continue;
+        }
+        let rc = unsafe { libc::kill(i32::try_from(pid).unwrap_or(i32::MAX), libc::SIGKILL) };
+        if rc == 0 {
+            killed = killed.saturating_add(1);
+        } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+            failed = failed.saturating_add(1);
+        }
+    }
+    tracing::warn!(
+        agent_uid,
+        killed,
+        failed,
+        "swept remaining agent-owned processes before export"
+    );
+}
+
+#[cfg(not(unix))]
+fn kill_agent_processes(_agent_uid: u32) {}
+
+/// Real UID from `/proc/<pid>/status` (`Uid:\t<real>\t<effective>...`).
+fn proc_status_uid(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
 
 fn spawn_shutdown_listener(cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -674,6 +795,46 @@ mod tests {
             spec.validate(),
             Err(RunSpecError::UnsupportedSchema(99))
         ));
+    }
+
+    #[test]
+    fn zero_agent_ids_are_rejected() {
+        let mut spec = spec();
+        spec.agent_uid = 0;
+        assert!(matches!(spec.validate(), Err(RunSpecError::ZeroAgentUid)));
+        spec.agent_uid = 1001;
+        spec.agent_gid = 0;
+        assert!(matches!(spec.validate(), Err(RunSpecError::ZeroAgentGid)));
+    }
+
+    #[tokio::test]
+    async fn spec_wait_times_out_clearly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-spec.json");
+        let err = wait_for_spec(&path, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WorkerError::SpecTimeout { .. }), "{err}");
+        assert!(err.to_string().contains("did not appear"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn production_worker_fails_closed_when_not_root() {
+        if effective_uid() == 0 {
+            return;
+        }
+        let err = run_worker(Path::new("/definitely/not/a/spec.json"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WorkerError::RequiresRoot { .. }), "{err}");
+        assert!(err.to_string().contains("must run as root"), "{err}");
+    }
+
+    #[test]
+    fn proc_status_uid_parses_the_real_uid() {
+        let status = "Name:\tpython3\nUid:\t1001\t1001\t1001\t1001\nGid:\t1001\t1001\t1001\t1001\n";
+        assert_eq!(proc_status_uid(status), Some(1001));
+        assert_eq!(proc_status_uid("Name:\tpython3\n"), None);
     }
 
     #[test]

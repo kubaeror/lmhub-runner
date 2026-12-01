@@ -355,6 +355,12 @@ impl RunSpecFile {
         if self.export_run_id.is_empty() || self.internal_run_id.is_empty() {
             return Err(RunSpecError::MissingRunId);
         }
+        if self.agent_uid == 0 {
+            return Err(RunSpecError::ZeroAgentUid);
+        }
+        if self.agent_gid == 0 {
+            return Err(RunSpecError::ZeroAgentGid);
+        }
         Ok(())
     }
 }
@@ -414,6 +420,10 @@ pub enum RunSpecError {
     EmptyToken,
     #[error("worker spec run ids must not be empty")]
     MissingRunId,
+    #[error("worker spec agentUid must not be 0 (refusing to run agent commands as root)")]
+    ZeroAgentUid,
+    #[error("worker spec agentGid must not be 0 (refusing to run agent commands as root)")]
+    ZeroAgentGid,
 }
 
 /// Public `result.json` (schema v2). Contains no source, paths or conversation.

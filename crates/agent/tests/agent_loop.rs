@@ -222,6 +222,8 @@ fn spec(base: &std::path::Path, provider: Arc<dyn Provider>) -> RunSpec {
             walk_max_entries: 10_000,
             run_as_uid: None,
             run_as_gid: None,
+            home_dir: None,
+            tmp_dir: None,
         },
     }
 }

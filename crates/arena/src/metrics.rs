@@ -44,6 +44,9 @@ pub struct ResultContext {
     /// Catalog model id, e.g. `gpt-5.5`.
     pub model_id: String,
     pub scenario: String,
+    /// Wall-clock start of the whole worker pipeline. RFC3339 UTC millis.
+    /// Together with `finished_at` this pins the public duration arithmetic.
+    pub started_at: String,
     /// Wall-clock end of the whole worker pipeline, agent + install + build +
     /// screenshot (queue excluded). RFC3339 UTC millis.
     ///
@@ -94,11 +97,12 @@ pub fn map_result(
     stats: &StatisticsDocument,
     ctx: &ResultContext,
 ) -> Result<ResultV2, MetricsError> {
-    if !valid_pipeline_finish(&ctx.finished_at) {
-        return Err(MetricsError::IncompleteStatistics {
+    let started_at = parse_utc_millis(&ctx.started_at)
+        .ok_or(MetricsError::IncompleteStatistics { field: "startedAt" })?;
+    let finished_at =
+        parse_utc_millis(&ctx.finished_at).ok_or(MetricsError::IncompleteStatistics {
             field: "finishedAt",
-        });
-    }
+        })?;
     let agent_ms = stats
         .duration_ms
         .ok_or(MetricsError::IncompleteStatistics {
@@ -111,6 +115,14 @@ pub fn map_result(
         .saturating_add(ctx.install_ms)
         .saturating_add(ctx.build_ms)
         .saturating_add(ctx.screenshot_ms);
+    let expected_finish = started_at
+        .as_millisecond()
+        .saturating_add(i64::try_from(duration_ms).unwrap_or(i64::MAX));
+    if finished_at.as_millisecond() != expected_finish {
+        return Err(MetricsError::IncompleteStatistics {
+            field: "finishedAt",
+        });
+    }
     let (tools_called, tool_stats) = aggregate_tools(&ctx.events);
 
     Ok(ResultV2 {
@@ -119,7 +131,7 @@ pub fn map_result(
         model_id: ctx.model_id.clone(),
         scenario: ctx.scenario.clone(),
         run_id: ctx.export_run_id.clone(),
-        started_at: stats.started_at.clone(),
+        started_at: ctx.started_at.clone(),
         finished_at: ctx.finished_at.clone(),
         duration_ms,
         turns_used: stats.performance.llm_requests,
@@ -172,18 +184,18 @@ fn map_agent_status(status: CoreRunStatus) -> AgentStatus {
     }
 }
 
-/// The pipeline finish must be a UTC RFC3339 instant at millisecond precision.
+/// Parse a UTC RFC3339 instant at millisecond precision.
 ///
-/// An empty default context is the dangerous case: publishing `finishedAt: ""`
-/// would silently break `startedAt + durationMs == finishedAt`. Sub-millisecond
+/// An empty default context is the dangerous case: publishing `startedAt: ""`
+/// or `finishedAt: ""` would silently break the public interval. Sub-millisecond
 /// precision is rejected because the public contract is millisecond-based.
-fn valid_pipeline_finish(value: &str) -> bool {
+fn parse_utc_millis(value: &str) -> Option<jiff::Timestamp> {
     if value.is_empty() || !(value.ends_with('Z') || value.ends_with("+00:00")) {
-        return false;
+        return None;
     }
     match value.parse::<jiff::Timestamp>() {
-        Ok(timestamp) => timestamp.as_nanosecond() % 1_000_000 == 0,
-        Err(_) => false,
+        Ok(timestamp) if timestamp.as_nanosecond() % 1_000_000 == 0 => Some(timestamp),
+        _ => None,
     }
 }
 
@@ -356,7 +368,11 @@ mod tests {
 
     fn context() -> ResultContext {
         let mut ctx = ResultContext::new("run_2026-12-01T12-00-00-000Z", "m", "s");
+        ctx.started_at = "2026-12-01T12:00:00.000Z".into();
         ctx.finished_at = "2026-12-01T12:06:00.000Z".into();
+        ctx.install_ms = 42_000;
+        ctx.build_ms = 51_000;
+        ctx.screenshot_ms = 8_000;
         ctx
     }
 
@@ -456,10 +472,8 @@ mod tests {
         let err = map_result(&doc, &ResultContext::default()).unwrap_err();
         assert_eq!(
             err,
-            MetricsError::IncompleteStatistics {
-                field: "finishedAt"
-            },
-            "the default context must never publish an empty finishedAt"
+            MetricsError::IncompleteStatistics { field: "startedAt" },
+            "the default context must never publish an empty startedAt"
         );
         for bad in [
             "",
@@ -478,6 +492,37 @@ mod tests {
                 "finished_at {bad:?} must be rejected"
             );
         }
+        let mut ctx = context();
+        ctx.started_at = "not-a-timestamp".into();
+        assert_eq!(
+            map_result(&doc, &ctx).unwrap_err(),
+            MetricsError::IncompleteStatistics { field: "startedAt" }
+        );
+    }
+
+    #[test]
+    fn phase_sum_must_match_the_context_interval() {
+        let doc = stats(Some(0.1));
+        let ctx = context();
+        let result = map_result(&doc, &ctx).unwrap();
+        assert_eq!(result.started_at, "2026-12-01T12:00:00.000Z");
+        assert_eq!(result.finished_at, "2026-12-01T12:06:00.000Z");
+        assert_eq!(result.duration_ms, 360_000);
+        let started: jiff::Timestamp = result.started_at.parse().unwrap();
+        let finished: jiff::Timestamp = result.finished_at.parse().unwrap();
+        assert_eq!(
+            finished.as_millisecond() - started.as_millisecond(),
+            result.duration_ms as i64
+        );
+
+        let mut mismatched = context();
+        mismatched.finished_at = "2026-12-01T12:06:01.000Z".into();
+        assert_eq!(
+            map_result(&doc, &mismatched).unwrap_err(),
+            MetricsError::IncompleteStatistics {
+                field: "finishedAt"
+            }
+        );
     }
 
     #[test]

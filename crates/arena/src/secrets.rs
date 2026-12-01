@@ -1,13 +1,13 @@
 //! Secret detection for worker artifacts.
 //!
-//! Two independent rules are applied to every text artifact:
+//! Two independent rules are applied to every artifact (text or binary):
 //!
 //! 1. **Registered secrets** from [`lmhub_core::redact`] (API keys/tokens
 //!    stored by the backend, provider credentials, the run token). Detection
 //!    reuses the exact scrubbing engine: if `scrub(text) != text`, the text
 //!    contained a known secret.
 //! 2. **Recognizable key shapes** (`sk-…`, `AKIA…`, GitHub/Slack tokens,
-//!    PEM private keys). These catch values the backend never registered.
+//!    PEM/PGP private keys). These catch values the backend never registered.
 //!
 //! Errors deliberately carry only a location and a category, never the
 //! matched value: a secret-scan failure must be safe to log and return to the
@@ -15,16 +15,15 @@
 
 use std::path::{Path, PathBuf};
 
-/// Guard rail for source archives: only text entries are pattern-scanned.
-/// Binary entries are still validated for safe paths by the exporter, but a
-/// random byte sequence is not a leaked credential.
+/// Recognizable credential shapes. Binary entries are scanned too, so the
+/// matcher works on raw bytes; non-UTF-8 assets cannot hide an ASCII key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretKind {
     /// A value registered with [`lmhub_core::redact`].
     Registered,
     /// A well-known API-key shape.
     ApiKey(&'static str),
-    /// A PEM private-key header.
+    /// A PEM/PGP private-key header.
     PrivateKey,
 }
 
@@ -39,9 +38,12 @@ impl std::fmt::Display for SecretKind {
 }
 
 /// Patterns that identify credential-like values without knowing the secret.
-/// The longer `sk-ant-` prefix is checked before the generic `sk-`.
+/// Structured `sk-` prefixes are checked before the generic form.
 pub const KEY_PATTERNS: &[(&str, &str)] = &[
     ("sk-ant-", "Anthropic"),
+    ("sk-proj-", "OpenAI project"),
+    ("sk-live-", "live API"),
+    ("sk-test-", "test API"),
     ("sk-", "OpenAI-style"),
     ("AKIA", "AWS access-key"),
     ("ghp_", "GitHub"),
@@ -49,25 +51,42 @@ pub const KEY_PATTERNS: &[(&str, &str)] = &[
     ("xoxb-", "Slack bot"),
 ];
 
-/// PEM private-key header marker.
-pub const PRIVATE_KEY_MARKER: &str = "-----BEGIN PRIVATE KEY-----";
+/// PEM/PGP private-key headers that must never appear in exported source.
+pub const PRIVATE_KEY_MARKERS: &[&str] = &[
+    "-----BEGIN PRIVATE KEY-----",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "-----BEGIN EC PRIVATE KEY-----",
+    "-----BEGIN OPENSSH PRIVATE KEY-----",
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+    "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+];
+
+/// Structured `sk-` prefixes that are meaningful on their own.
+const STRUCTURED_SK_PREFIXES: &[&str] = &["sk-ant-", "sk-proj-", "sk-live-", "sk-test-"];
 
 /// Detect a secret in one text blob. Returns the category only.
 pub fn scan_text(text: &str) -> Option<SecretKind> {
-    if lmhub_core::redact::scrub(text) != text {
+    scan_bytes(text.as_bytes())
+}
+
+/// Detect a secret in raw bytes. Registered values are found through the
+/// scrubbing engine; ASCII key shapes are matched byte-for-byte.
+pub fn scan_bytes(bytes: &[u8]) -> Option<SecretKind> {
+    let text = String::from_utf8_lossy(bytes);
+    if lmhub_core::redact::scrub(&text) != text {
         return Some(SecretKind::Registered);
     }
-    if text.contains(PRIVATE_KEY_MARKER) {
+    if PRIVATE_KEY_MARKERS
+        .iter()
+        .any(|marker| contains_bytes(bytes, marker.as_bytes()))
+    {
         return Some(SecretKind::PrivateKey);
     }
     for (pattern, label) in KEY_PATTERNS {
-        let found = if *pattern == "sk-" || *pattern == "sk-ant-" {
-            // `sk-` alone is far too broad for source code ("task-",
-            // "risk-", "disk-"): require a token boundary and a key-shaped
-            // first character after the prefix.
-            contains_key_prefixed_token(text, pattern)
+        let found = if pattern.starts_with("sk-") {
+            contains_key_prefixed_token(bytes, pattern)
         } else {
-            text.contains(pattern)
+            contains_bytes(bytes, pattern.as_bytes())
         };
         if found {
             return Some(SecretKind::ApiKey(label));
@@ -76,15 +95,44 @@ pub fn scan_text(text: &str) -> Option<SecretKind> {
     None
 }
 
-fn contains_key_prefixed_token(text: &str, prefix: &str) -> bool {
-    text.match_indices(prefix).any(|(index, _)| {
-        let boundary = text[..index]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
-        let next = text[index + prefix.len()..].chars().next();
-        boundary && next.is_some_and(|c| c.is_ascii_alphanumeric())
-    })
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn contains_key_prefixed_token(haystack: &[u8], prefix: &str) -> bool {
+    let prefix = prefix.as_bytes();
+    let mut offset = 0;
+    while let Some(index) = find_bytes(&haystack[offset..], prefix) {
+        let index = offset + index;
+        let boundary = index == 0
+            || !haystack[index - 1].is_ascii_alphanumeric() && haystack[index - 1] != b'_';
+        let rest = &haystack[index + prefix.len()..];
+        let run = rest
+            .iter()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(**byte, b'-' | b'_'))
+            .count();
+        let structured = STRUCTURED_SK_PREFIXES
+            .iter()
+            .any(|candidate| candidate.as_bytes() == prefix);
+        let minimum = if structured { 1 } else { 20 };
+        if boundary && run >= minimum {
+            return true;
+        }
+        offset = index + prefix.len();
+    }
+    false
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 /// A scan failure safe to log: no secret value is ever embedded.
@@ -96,7 +144,7 @@ pub enum SecretScanError {
     Io { path: PathBuf, detail: String },
 }
 
-/// Scan every text entry of a (gzip) source tar.
+/// Scan every entry of a (gzip) source tar, including binary entries.
 ///
 /// Entry paths are included as *location labels* only when they are
 /// themselves pattern-free; an attacker-controlled filename that looks like a
@@ -122,16 +170,13 @@ pub fn scan_source_tar(path: &Path) -> Result<(), SecretScanError> {
             .map(|p| safe_label(&p.to_string_lossy()))
             .unwrap_or_else(|_| "<unreadable entry>".to_string());
         let mut bytes = Vec::new();
-        if std::io::Read::read_to_end(&mut entry, &mut bytes).is_err() {
-            continue;
+        if let Err(error) = std::io::Read::read_to_end(&mut entry, &mut bytes) {
+            return Err(SecretScanError::Io {
+                path: path.to_path_buf(),
+                detail: format!("source archive entry {label}: {error}"),
+            });
         }
-        // Only textual files are scanned for secrets. Valid UTF-8 is a good
-        // approximation; binary assets cannot leak a registered value in a
-        // form `scrub` would recognize anyway.
-        let Ok(text) = String::from_utf8(bytes) else {
-            continue;
-        };
-        if let Some(kind) = scan_text(&text) {
+        if let Some(kind) = scan_bytes(&bytes) {
             return Err(SecretScanError::Detected {
                 location: format!("source archive entry {label}"),
                 kind,
@@ -166,12 +211,15 @@ fn safe_path_label(path: &str) -> bool {
     if lmhub_core::redact::scrub(path) != path {
         return false;
     }
-    if path.contains(PRIVATE_KEY_MARKER) {
+    if PRIVATE_KEY_MARKERS
+        .iter()
+        .any(|marker| path.contains(marker))
+    {
         return false;
     }
     !KEY_PATTERNS.iter().any(|(pattern, _)| {
-        if *pattern == "sk-" || *pattern == "sk-ant-" {
-            contains_key_prefixed_token(path, pattern)
+        if pattern.starts_with("sk-") {
+            contains_key_prefixed_token(path.as_bytes(), pattern)
         } else {
             path.contains(pattern)
         }
@@ -200,8 +248,17 @@ mod tests {
     #[test]
     fn detects_every_required_key_pattern() {
         for (value, expected) in [
-            (concat!("sk-live-", "abc"), Some(SecretKind::ApiKey("OpenAI-style"))),
+            (concat!("sk-live-", "abc"), Some(SecretKind::ApiKey("live API"))),
             (concat!("sk-ant-", "api03-abc"), Some(SecretKind::ApiKey("Anthropic"))),
+            (
+                concat!("sk-proj-", "abcdefghijklmnopqrstuvwxyz"),
+                Some(SecretKind::ApiKey("OpenAI project")),
+            ),
+            ("sk-test-abc", Some(SecretKind::ApiKey("test API"))),
+            (
+                concat!("sk-", "abcdefghijklmnopqrst"),
+                Some(SecretKind::ApiKey("OpenAI-style")),
+            ),
             (
                 concat!("AKIA", "IOSFODNN7EXAMPLE"),
                 Some(SecretKind::ApiKey("AWS access-key")),
@@ -216,8 +273,18 @@ mod tests {
                 "-----BEGIN PRIVATE KEY-----\nMIIE...",
                 Some(SecretKind::PrivateKey),
             ),
+            (
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIE...",
+                Some(SecretKind::PrivateKey),
+            ),
+            (
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn...",
+                Some(SecretKind::PrivateKey),
+            ),
             ("ordinary source code", None),
             ("task-runner and disk-usage and risk-assessment", None),
+            ("sk-learn is a course, not a key", None),
+            ("sk-image is a prompt prefix", None),
         ] {
             assert_eq!(scan_text(value), expected, "value {value:?}");
         }
@@ -246,11 +313,36 @@ mod tests {
     }
 
     #[test]
-    fn source_tar_scan_skips_binary_entries() {
+    fn source_tar_scan_scans_binary_entries_too() {
         let dir = tempfile::tempdir().unwrap();
         let tar_path = dir.path().join("source.tar.gz");
-        write_gzip_tar(&tar_path, &[("logo.bin", b"\x00\x01\x02sk-\xff")]);
-        assert!(scan_source_tar(&tar_path).is_ok());
+        write_gzip_tar(
+            &tar_path,
+            &[("logo.bin", b"\x00\xffsk-abcdefghijklmnopqrst\x00")],
+        );
+        let err = scan_source_tar(&tar_path).unwrap_err();
+        assert!(matches!(err, SecretScanError::Detected { .. }), "{err}");
+    }
+
+    #[test]
+    fn source_tar_scan_fails_closed_on_entry_read_errors() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tar_path = dir.path().join("truncated.tar.gz");
+        let mut header = tar::Header::new_gnu();
+        header.set_path("big.txt").unwrap();
+        header.set_size(100);
+        header.set_mode(0o644);
+        header.set_cksum();
+        let file = std::fs::File::create(&tar_path).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        encoder.write_all(header.as_bytes()).unwrap();
+        encoder.write_all(b"0123456789").unwrap();
+        encoder.finish().unwrap();
+
+        let err = scan_source_tar(&tar_path).unwrap_err();
+        assert!(matches!(err, SecretScanError::Io { .. }), "{err}");
     }
 
     #[test]
