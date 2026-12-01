@@ -1,0 +1,22 @@
+# Arena export contract notes
+
+The public `result.json` schema is versioned here as
+`crates/arena/tests/fixtures/schema/result.v2.schema.json`. The display repo owns
+the authoritative Zod contract (`web/packages/contracts/src/arena.ts`); this repo
+must not vendor or fork it.
+
+## Unknown pricing
+
+`costUsd` is `null` when pricing is unknown. It is never fabricated as `0`.
+`tokenUsage.cacheReadTokens`, `cacheWriteTokens` and `cacheHitRate` are also
+nullable when the provider does not report them.
+
+## Display-contract gate
+
+The current display `ArenaResultSchema` / `TokenUsageSchema` use `.optional()`
+for `costUsd`, `cacheReadTokens`, `cacheWriteTokens` and `cacheHitRate`.
+Zod's `.optional()` accepts `undefined`, not `null`. Before the Phase 1
+display-contract gate, the display repo must switch those fields to
+`.nullish()` (or an equivalent number-or-null schema) so the checked-in
+fixtures validate unchanged. That change belongs in the display repo; this
+repo only mirrors the contract types and records the requirement here.

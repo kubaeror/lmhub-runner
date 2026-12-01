@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arena.lmhub.local/schema/index.v2.schema.json",
+  "title": "lmhub arena public index.json (schema v2)",
+  "description": "Checked-in mirror of crates/arena/src/types.rs IndexV2. scenarioTs is required by the display contract.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["generatedAt", "runs"],
+  "properties": {
+    "generatedAt": {
+      "type": "string"
+    },
+    "runs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scenarioTs", "models"],
+        "properties": {
+          "scenarioTs": {
+            "type": "string"
+          },
+          "scenario": {
+            "type": "string"
+          },
+          "syncedAt": {
+            "type": "string"
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "syncAttempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "syncError": {
+            "type": "string"
+          },
+          "taskPrompt": {
+            "type": "string"
+          },
+          "promptSha256": {
+            "type": "string"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["model"],
+              "properties": {
+                "model": {
+                  "type": "string"
+                },
+                "modelId": {
+                  "type": "string"
+                },
+                "dir": {
+                  "type": "string"
+                },
+                "slug": {
+                  "type": "string"
+                },
+                "startedAt": {
+                  "type": "string"
+                },
+                "endedAt": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "turns": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "tokensIn": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "tokensOut": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "cost": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "durationMs": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "judgeScore": {
+                  "type": "number"
+                },
+                "success": {
+                  "type": "boolean"
+                },
+                "buildStatus": {
+                  "$ref": "#/$defs/buildStatus"
+                },
+                "previewAvailable": {
+                  "type": "boolean"
+                },
+                "agentStatus": {
+                  "$ref": "#/$defs/agentStatus"
+                },
+                "toolCallsFailed": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "agentStatus": {
+      "type": "string",
+      "enum": ["completed", "error", "timeout", "cancelled", "limit_exceeded"]
+    },
+    "buildStatus": {
+      "type": "string",
+      "enum": ["not_run", "success", "install_failed", "build_failed", "timeout"]
+    }
+  }
+}

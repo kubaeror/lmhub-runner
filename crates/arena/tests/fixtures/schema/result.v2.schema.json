@@ -1,0 +1,315 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arena.lmhub.local/schema/result.v2.schema.json",
+  "title": "lmhub arena public result.json (schema v2)",
+  "description": "Checked-in mirror of crates/arena/src/types.rs ResultV2. Unknown pricing is null, never 0.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "model",
+    "modelId",
+    "scenario",
+    "runId",
+    "startedAt",
+    "finishedAt",
+    "durationMs",
+    "turnsUsed",
+    "maxTurns",
+    "totalToolCalls",
+    "toolsCalled",
+    "tokenUsage",
+    "costUsd",
+    "success",
+    "status",
+    "errors",
+    "warningsCount",
+    "agentStatus",
+    "buildStatus",
+    "previewAvailable",
+    "build",
+    "phases",
+    "toolStats",
+    "dependencyCheck"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 2
+    },
+    "model": {
+      "type": "string"
+    },
+    "modelId": {
+      "type": "string"
+    },
+    "scenario": {
+      "type": "string"
+    },
+    "runId": {
+      "type": "string"
+    },
+    "startedAt": {
+      "type": "string"
+    },
+    "finishedAt": {
+      "type": "string"
+    },
+    "durationMs": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "turnsUsed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "maxTurns": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "totalToolCalls": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "toolsCalled": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "count"],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "tokenUsage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["prompt", "completion", "total"],
+      "properties": {
+        "prompt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "completion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cacheReadTokens": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "cacheWriteTokens": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "cacheHitRate": {
+          "type": ["number", "null"]
+        }
+      }
+    },
+    "costUsd": {
+      "type": ["number", "null"],
+      "minimum": 0
+    },
+    "stopReason": {
+      "type": ["string", "null"]
+    },
+    "success": {
+      "type": "boolean"
+    },
+    "status": {
+      "$ref": "#/$defs/agentStatus"
+    },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "warningsCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "agentStatus": {
+      "$ref": "#/$defs/agentStatus"
+    },
+    "buildStatus": {
+      "$ref": "#/$defs/buildStatus"
+    },
+    "previewAvailable": {
+      "type": "boolean"
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["installMs", "buildMs"],
+      "properties": {
+        "installMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "buildMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "exitCode": {
+          "type": ["integer", "null"]
+        }
+      }
+    },
+    "phases": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "queueMs",
+        "agentMs",
+        "installMs",
+        "buildMs",
+        "screenshotMs",
+        "totalMs"
+      ],
+      "properties": {
+        "queueMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "agentMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "installMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "buildMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "screenshotMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "totalMs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "toolStats": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "calls",
+          "ok",
+          "failed",
+          "durationMsTotal",
+          "durationMsMax",
+          "errors"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "calls": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "durationMsTotal": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "durationMsMax": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["message", "count"],
+              "properties": {
+                "message": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "dependencyCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["missing", "extra", "wrongVersions"],
+      "properties": {
+        "missing": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "extra": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "wrongVersions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "expected", "actual"],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "expected": {
+                "type": "string"
+              },
+              "actual": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "agentStatus": {
+      "type": "string",
+      "enum": ["completed", "error", "timeout", "cancelled", "limit_exceeded"]
+    },
+    "buildStatus": {
+      "type": "string",
+      "enum": ["not_run", "success", "install_failed", "build_failed", "timeout"]
+    }
+  }
+}

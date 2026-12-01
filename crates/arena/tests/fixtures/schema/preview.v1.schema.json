@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arena.lmhub.local/schema/preview.v1.schema.json",
+  "title": "lmhub arena preview.json (schema v1)",
+  "description": "Checked-in mirror of crates/arena/src/types.rs PreviewManifest.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "runId",
+    "model",
+    "task",
+    "staticExport",
+    "entry",
+    "routes",
+    "builtAt",
+    "build",
+    "sourceSha256",
+    "previewSha256",
+    "sizeBytes"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "runId": {
+      "type": "string"
+    },
+    "model": {
+      "type": "string"
+    },
+    "task": {
+      "type": "string"
+    },
+    "staticExport": {
+      "type": "boolean"
+    },
+    "entry": {
+      "type": "string"
+    },
+    "routes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "builtAt": {
+      "type": "string"
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "buildMs"],
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/buildStatus"
+        },
+        "exitCode": {
+          "type": ["integer", "null"]
+        },
+        "buildMs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "sourceSha256": {
+      "type": "string"
+    },
+    "previewSha256": {
+      "type": "string"
+    },
+    "sizeBytes": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "$defs": {
+    "buildStatus": {
+      "type": "string",
+      "enum": ["not_run", "success", "install_failed", "build_failed", "timeout"]
+    }
+  }
+}

@@ -17,6 +17,9 @@ const STATISTICS: &str = include_str!("fixtures/statistics.json");
 const EXPECTED_RESULT: &str = include_str!("fixtures/result.json");
 const INDEX: &str = include_str!("fixtures/index.json");
 const PREVIEW: &str = include_str!("fixtures/preview.json");
+const RESULT_SCHEMA: &str = include_str!("fixtures/schema/result.v2.schema.json");
+const INDEX_SCHEMA: &str = include_str!("fixtures/schema/index.v2.schema.json");
+const PREVIEW_SCHEMA: &str = include_str!("fixtures/schema/preview.v1.schema.json");
 
 fn fixture_events() -> Vec<RunEvent> {
     let mut events = Vec::new();
@@ -58,6 +61,7 @@ fn fixture_context() -> ResultContext {
         model: "gpt-5.5".into(),
         model_id: "gpt-5.5".into(),
         scenario: "website".into(),
+        finished_at: "2026-12-01T12:06:00.000Z".into(),
         max_turns: 30,
         queue_ms: 1_200,
         install_ms: 42_000,
@@ -92,6 +96,52 @@ fn statistics_fixture_maps_to_the_expected_result_fixture() {
     // The published document must also parse back into the contract type.
     let parsed: ResultV2 = serde_json::from_str(EXPECTED_RESULT).unwrap();
     assert_eq!(parsed, result);
+
+    // finishedAt is the whole worker pipeline's end, not the agent loop's.
+    assert_eq!(
+        stats.finished_at.as_deref(),
+        Some("2026-12-01T12:04:19.000Z")
+    );
+    let agent_started: jiff::Timestamp = stats.started_at.parse().unwrap();
+    let agent_finished: jiff::Timestamp = stats.finished_at.as_deref().unwrap().parse().unwrap();
+    assert_eq!(
+        agent_finished.as_millisecond() - agent_started.as_millisecond(),
+        stats.duration_ms.unwrap() as i64,
+        "the statistics fixture must describe the agent interval it reports"
+    );
+    assert_eq!(result.finished_at, "2026-12-01T12:06:00.000Z");
+    let started: jiff::Timestamp = result.started_at.parse().unwrap();
+    let finished: jiff::Timestamp = result.finished_at.parse().unwrap();
+    assert_eq!(
+        finished.as_millisecond() - started.as_millisecond(),
+        result.duration_ms as i64,
+        "startedAt + durationMs must equal finishedAt"
+    );
+}
+
+fn validate_schema(schema_text: &str, instance: &Value) {
+    let schema: Value = serde_json::from_str(schema_text).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let errors: Vec<String> = validator
+        .iter_errors(instance)
+        .map(|error| error.to_string())
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "schema validation failed: {errors:#?}\ninstance: {instance}"
+    );
+}
+
+#[test]
+fn fixtures_validate_against_the_checked_in_schema_mirror() {
+    let result: Value = serde_json::from_str(EXPECTED_RESULT).unwrap();
+    validate_schema(RESULT_SCHEMA, &result);
+
+    let index: Value = serde_json::from_str(INDEX).unwrap();
+    validate_schema(INDEX_SCHEMA, &index);
+
+    let preview: Value = serde_json::from_str(PREVIEW).unwrap();
+    validate_schema(PREVIEW_SCHEMA, &preview);
 }
 
 #[test]
@@ -108,6 +158,9 @@ fn unknown_pricing_stays_null_in_the_contract_document() {
     );
     assert!(value["costUsd"].is_null());
     assert!(!value["costUsd"].is_number());
+
+    // The required null-cost case must remain a valid contract document.
+    validate_schema(RESULT_SCHEMA, &value);
 }
 
 #[test]

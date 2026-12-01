@@ -19,3 +19,10 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 clap = { workspace = true }
 aws-sdk-s3 = { workspace = true }
+
+[dev-dependencies]
+# Contract fixtures are validated against the checked-in JSON Schema mirror.
+# HTTP/file resolution is disabled: the mirror has no external references.
+jsonschema = { version = "0.64", default-features = false }
+# Timestamp arithmetic for the result start/finish invariant.
+jiff = { workspace = true }

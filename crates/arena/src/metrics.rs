@@ -8,6 +8,9 @@
 //! - `success = agentStatus == completed && buildStatus == success`.
 //! - `costUsd` is copied from `pricing.totalUsd`; an unknown price stays
 //!   `null` (never a fabricated `0`).
+//! - `finishedAt` is the worker pipeline's wall-clock end supplied by
+//!   [`ResultContext`], not the agent loop's earlier `statistics.finishedAt`.
+//!   It must equal `startedAt + durationMs` (queue excluded).
 //! - `durationMs` excludes queue wait but includes install/build/screenshot;
 //!   `phases` carries the queue wait separately.
 //! - Tool statistics are aggregated from `events.jsonl` by tool name. The
@@ -41,6 +44,13 @@ pub struct ResultContext {
     /// Catalog model id, e.g. `gpt-5.5`.
     pub model_id: String,
     pub scenario: String,
+    /// Wall-clock end of the whole worker pipeline, agent + install + build +
+    /// screenshot (queue excluded). RFC3339 UTC millis.
+    ///
+    /// This is deliberately not `statistics.finishedAt`: the statistics
+    /// document is finalized when the agent loop ends, before post-agent
+    /// phases run. `startedAt + durationMs` must equal this instant.
+    pub finished_at: String,
     pub max_turns: u64,
     pub queue_ms: u64,
     pub install_ms: u64,
@@ -84,12 +94,6 @@ pub fn map_result(
     stats: &StatisticsDocument,
     ctx: &ResultContext,
 ) -> Result<ResultV2, MetricsError> {
-    let finished_at = stats
-        .finished_at
-        .clone()
-        .ok_or(MetricsError::IncompleteStatistics {
-            field: "finishedAt",
-        })?;
     let agent_ms = stats
         .duration_ms
         .ok_or(MetricsError::IncompleteStatistics {
@@ -111,7 +115,7 @@ pub fn map_result(
         scenario: ctx.scenario.clone(),
         run_id: ctx.export_run_id.clone(),
         started_at: stats.started_at.clone(),
-        finished_at,
+        finished_at: ctx.finished_at.clone(),
         duration_ms,
         turns_used: stats.performance.llm_requests,
         max_turns: ctx.max_turns,
@@ -277,7 +281,7 @@ mod tests {
             model: "gpt-5.5".into(),
             reasoning: "high".into(),
             started_at: "2026-12-01T12:00:00.000Z".into(),
-            finished_at: Some("2026-12-01T12:06:00.000Z".into()),
+            finished_at: Some("2026-12-01T12:04:19.000Z".into()),
             duration_ms: Some(259_000),
             tokens: TokensBlock {
                 input: 1_000,
@@ -392,6 +396,7 @@ mod tests {
     #[test]
     fn duration_excludes_queue_and_sums_worker_phases() {
         let mut ctx = ResultContext::new("run_2026-12-01T12-00-00-000Z", "m", "s");
+        ctx.finished_at = "2026-12-01T12:06:00.000Z".into();
         ctx.queue_ms = 1_200;
         ctx.install_ms = 42_000;
         ctx.build_ms = 51_000;
@@ -401,6 +406,21 @@ mod tests {
         assert_eq!(result.phases.total_ms, 360_000);
         assert_eq!(result.phases.queue_ms, 1_200);
         assert_eq!(result.phases.agent_ms, 259_000);
+        assert_eq!(result.finished_at, "2026-12-01T12:06:00.000Z");
+    }
+
+    #[test]
+    fn public_finish_uses_the_pipeline_end_not_the_statistics_end() {
+        let doc = stats(Some(0.1));
+        let statistics_finished = doc.finished_at.clone().unwrap();
+        let mut ctx = ResultContext::new("run_2026-12-01T12-00-00-000Z", "m", "s");
+        ctx.finished_at = "2026-12-01T12:06:00.000Z".into();
+        let result = map_result(&doc, &ctx).unwrap();
+        assert_eq!(result.finished_at, ctx.finished_at);
+        assert_ne!(
+            result.finished_at, statistics_finished,
+            "the public finish must include post-agent phases"
+        );
     }
 
     #[test]
@@ -416,16 +436,6 @@ mod tests {
 
     #[test]
     fn incomplete_statistics_are_rejected_instead_of_guessed() {
-        let mut doc = stats(Some(0.1));
-        doc.finished_at = None;
-        let err = map_result(&doc, &ResultContext::default()).unwrap_err();
-        assert_eq!(
-            err,
-            MetricsError::IncompleteStatistics {
-                field: "finishedAt"
-            }
-        );
-
         let mut doc = stats(Some(0.1));
         doc.duration_ms = None;
         let err = map_result(&doc, &ResultContext::default()).unwrap_err();

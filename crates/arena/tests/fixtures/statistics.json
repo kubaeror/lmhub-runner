@@ -8,7 +8,7 @@
   "model": "gpt-5.5",
   "reasoning": "high",
   "startedAt": "2026-12-01T12:00:00.000Z",
-  "finishedAt": "2026-12-01T12:06:00.000Z",
+  "finishedAt": "2026-12-01T12:04:19.000Z",
   "durationMs": 259000,
   "tokens": {
     "input": 120000,
