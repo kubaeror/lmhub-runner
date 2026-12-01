@@ -214,13 +214,19 @@ pub enum SecretScanError {
 /// themselves pattern-free; an attacker-controlled filename that looks like a
 /// key is redacted from the error.
 pub fn scan_source_tar(path: &Path) -> Result<(), SecretScanError> {
+    scan_tar_entries(path, "source archive")
+}
+
+/// Scan a gzip tar with a caller-supplied archive label (e.g. `preview
+/// archive`). Used at the publish boundary for every public tar.
+pub fn scan_tar_entries(path: &Path, archive: &str) -> Result<(), SecretScanError> {
     let file = std::fs::File::open(path).map_err(|e| SecretScanError::Io {
         path: path.to_path_buf(),
         detail: e.to_string(),
     })?;
     let decoder = flate2::read::GzDecoder::new(file);
-    let mut archive = tar::Archive::new(decoder);
-    let entries = archive.entries().map_err(|e| SecretScanError::Io {
+    let mut archive_reader = tar::Archive::new(decoder);
+    let entries = archive_reader.entries().map_err(|e| SecretScanError::Io {
         path: path.to_path_buf(),
         detail: e.to_string(),
     })?;
@@ -237,12 +243,12 @@ pub fn scan_source_tar(path: &Path) -> Result<(), SecretScanError> {
         if let Err(error) = std::io::Read::read_to_end(&mut entry, &mut bytes) {
             return Err(SecretScanError::Io {
                 path: path.to_path_buf(),
-                detail: format!("source archive entry {label}: {error}"),
+                detail: format!("{archive} entry {label}: {error}"),
             });
         }
         if let Some(kind) = scan_bytes(&bytes) {
             return Err(SecretScanError::Detected {
-                location: format!("source archive entry {label}"),
+                location: format!("{archive} entry {label}"),
                 kind,
             });
         }

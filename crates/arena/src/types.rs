@@ -697,6 +697,57 @@ pub struct IndexModelV2 {
     pub tool_calls_failed: Option<u64>,
 }
 
+/// Public `arena/stats.json`, matching the display `ArenaStatsSchema`.
+///
+/// `cost` and `tps` are always present (possibly empty); `observability` is
+/// optional and omitted when no producer supplies it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArenaStatsV2 {
+    pub generated_at: String,
+    pub cost: Vec<ArenaCostEntry>,
+    pub tps: Vec<ArenaTpsEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observability: Option<serde_json::Value>,
+}
+
+/// Per-model cost aggregate in `arena/stats.json` (camelCase contract).
+///
+/// Unknown costs stay `null`: when any run for a model has no price, the
+/// aggregate is withheld rather than reporting a partial sum as the total.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArenaCostEntry {
+    pub model: String,
+    pub runs: u64,
+    pub successes: u64,
+    pub success_rate: f64,
+    pub total_cost: Option<f64>,
+    pub cost_per_success: Option<f64>,
+    pub avg_cost_per_run: Option<f64>,
+    pub total_tokens: u64,
+}
+
+/// Per-model throughput aggregate in `arena/stats.json`.
+///
+/// The display contract spells these fields in snake_case; unknown values are
+/// omitted instead of serialized as zero.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArenaTpsEntry {
+    pub model_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_tps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_cache_hit_rate: Option<f64>,
+    pub run_count: u64,
+}
+
 /// Preview bucket marker, written after `preview.tar.gz`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

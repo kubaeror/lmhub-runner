@@ -5,7 +5,9 @@
 //! source/manifest export packaging and secret/preview validation. Batch 3 adds
 //! the Postgres repository, the Docker container lifecycle and the thin queue
 //! orchestration. Batch 4 adds the Unix-socket LLM proxy and the worker-side
-//! remote provider. Later batches add the HTTP API and export reconciliation.
+//! remote provider. Batch 5 adds publication to the three buckets, the public
+//! index/stats documents and reindex repair; later batches add the HTTP API
+//! and CLI.
 
 pub mod build;
 pub mod cli;
@@ -16,6 +18,7 @@ pub mod export;
 pub mod llm_proxy;
 pub mod metrics;
 pub mod preview;
+pub mod publish;
 pub mod queue;
 pub mod remote_provider;
 pub mod s3;
