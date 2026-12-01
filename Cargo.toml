@@ -96,6 +96,14 @@ base64 = "0.23"
 bytes = "1"
 # 32 random bytes for run tokens. Matches sqlx-postgres's rand dependency.
 getrandom = "0.4"
+# Internal LLM proxy: axum router served by hyper's HTTP/1 server over a Unix
+# domain socket. `tower` supplies the service adapter; `http-body-util` is the
+# body plumbing shared by hyper 1 and axum 0.8.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
 
 [package]
 name = "lmhub-runner"

@@ -1,19 +1,24 @@
-//! Phase 0 worker: read a spec, run one agent with a local mock provider, and
-//! package the private/public/preview export tree.
+//! Arena worker: read a spec, run one agent, and package the
+//! private/public/preview export tree.
 //!
-//! Phase 0 deliberately has **no** database, Docker or network dependency:
-//! [`run_worker_with_root`] is the whole pipeline and tests point it at a
-//! temporary root. The backend/container wiring lands in later batches.
+//! `providerId == "mock"` keeps the deterministic Phase 0 provider used by
+//! tests. Every real provider is reached through
+//! [`crate::remote_provider::RemoteProvider`] over the read-only Unix socket;
+//! the worker deliberately has **no** database, Docker or TCP network
+//! dependency: [`run_worker_with_root`] is the whole pipeline and tests point
+//! it at a temporary root.
 //!
 //! Security posture:
 //! - the spec is read once and unlinked before the agent starts;
 //! - only the spec's allowlist reaches the sandbox; the worker never injects
-//!   provider/S3/DB secrets into the agent environment;
+//!   provider/S3/DB secrets into the agent environment (the only credential is
+//!   the scoped, expiring run token from the unlinked spec);
 //! - artifacts are 0700; only agent commands drop to the spec's UID/GID and
 //!   only when the worker itself runs as root;
 //! - a SIGTERM/INT cancels the agent token so terminal artifacts still land.
 
 use crate::export::{create_private_dir, package_export, ExportError, ExportRequest};
+use crate::remote_provider::RemoteProvider;
 use crate::types::{RunSpecError, RunSpecFile};
 use lmhub_agent::{execute, RunSpec};
 use lmhub_core::{
@@ -64,11 +69,6 @@ pub enum WorkerError {
     Spec(#[from] RunSpecError),
     #[error("invalid worker spec: {0}")]
     InvalidSpec(String),
-    #[error(
-        "provider {0:?} requires the remote LLM proxy, which lands in Batch 4; \
-         Phase 0 supports providerId=\"mock\" only"
-    )]
-    RemoteProvider(String),
     #[error("agent run failed: {0}")]
     Agent(String),
     #[error("agent terminal artifacts could not be persisted: {0}")]
@@ -115,9 +115,6 @@ async fn run_worker_inner(
     // an adapter ever echoes it the redaction engine now catches it too.
     lmhub_core::redact::register_extra(&spec.proxy.token);
     spec.validate()?;
-    if spec.provider_id != "mock" {
-        return Err(WorkerError::RemoteProvider(spec.provider_id.clone()));
-    }
 
     create_dir(work_root)?;
     let work_root = work_root.canonicalize().map_err(|source| WorkerError::Io {
@@ -141,6 +138,12 @@ async fn run_worker_inner(
     let reasoning = ReasoningLevel::parse_effort(&spec.reasoning).ok_or_else(|| {
         WorkerError::InvalidSpec(format!("unknown reasoning level {:?}", spec.reasoning))
     })?;
+    if spec.provider_id != "mock" && spec.proxy.socket.trim().is_empty() {
+        return Err(WorkerError::InvalidSpec(
+            "a non-mock worker spec must provide proxy.socket".into(),
+        ));
+    }
+    let provider = build_provider(&spec, &model);
 
     let layout = prepare_layout(&work_root)?;
     ensure_contained(&work_root, &layout.agent_dir)?;
@@ -183,7 +186,7 @@ async fn run_worker_inner(
     let mut printer = tokio::spawn(stream_events(event_rx));
 
     let run_spec = RunSpec {
-        provider: Arc::new(MockProvider::default()),
+        provider,
         model: model.clone(),
         family_override: None,
         reasoning,
@@ -671,6 +674,27 @@ async fn stream_events(mut events: tokio::sync::mpsc::UnboundedReceiver<lmhub_co
             println!("{line}");
         }
     }
+}
+
+/// Choose the worker's provider. The mock stays available for Phase 0 and
+/// tests; every real provider is reached through the backend proxy, so the
+/// worker never holds a provider key.
+fn build_provider(spec: &RunSpecFile, model: &ModelInfo) -> Arc<dyn Provider> {
+    if spec.provider_id == "mock" {
+        return Arc::new(MockProvider::default());
+    }
+    let caps = ProviderCaps {
+        tool_calls: model.capabilities.tool_call,
+        reasoning: model.capabilities.reasoning,
+        prompt_caching: model.capabilities.prompt_caching,
+    };
+    Arc::new(RemoteProvider::new(
+        PathBuf::from(&spec.proxy.socket),
+        spec.proxy.token.clone(),
+        spec.provider_id.clone(),
+        model.clone(),
+        caps,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1248,5 +1272,57 @@ mod tests {
         let second = provider.chat(&ChatRequest::new("m", "s")).await.unwrap();
         assert_eq!(second.stop_reason, StopReason::EndTurn);
         assert!(second.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn mock_spec_still_selects_the_local_mock_provider() {
+        let spec = spec();
+        let model = ModelInfo::bare("mock-1");
+        let provider = build_provider(&spec, &model);
+        assert_eq!(provider.id(), "mock");
+        assert!(!provider.requires_credentials());
+    }
+
+    #[test]
+    fn non_mock_spec_selects_the_remote_provider_with_model_caps() {
+        let mut spec = spec();
+        spec.provider_id = "openai".into();
+        spec.proxy.token = "run-token-that-must-not-leak".into();
+        let model = ModelInfo {
+            id: "gpt-5.5".into(),
+            name: "GPT 5.5".into(),
+            family: Some("GPT".into()),
+            context_window: Some(400_000),
+            max_output: Some(128_000),
+            capabilities: lmhub_core::Capabilities {
+                tool_call: true,
+                reasoning: true,
+                prompt_caching: false,
+                reasoning_levels: None,
+                reasoning_budget_min: None,
+                reasoning_budget_max: None,
+            },
+        };
+
+        let provider = build_provider(&spec, &model);
+        assert_eq!(provider.id(), "openai");
+        assert_eq!(provider.display_name(), "GPT 5.5");
+        assert_eq!(provider.provider_type(), "arena-proxy");
+        assert_eq!(provider.api_key_env(), "ARENA_PROXY");
+        assert!(
+            !provider.requires_credentials(),
+            "the proxy owns the provider key; the worker must not require one"
+        );
+        assert_eq!(
+            provider.caps(),
+            ProviderCaps {
+                tool_calls: true,
+                reasoning: true,
+                prompt_caching: false,
+            }
+        );
+        // The worker never looks up a real provider key; the only credential
+        // is the scoped run token inside the unlinked spec.
+        assert_eq!(provider.env_keys(), vec!["ARENA_PROXY".to_string()]);
     }
 }

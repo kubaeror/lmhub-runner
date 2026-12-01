@@ -1059,6 +1059,45 @@ impl ArenaRepository {
         Ok(run)
     }
 
+    /// Validate a run token **without a run id** and return its run.
+    ///
+    /// The internal LLM proxy only receives `Authorization: Bearer <token>`
+    /// from the worker, so the run must be found through the stored hash. The
+    /// lookup is indexed (`run_tokens_token_hash_idx`) and the hash comparison
+    /// is constant-time; expired, revoked and terminal-run tokens are rejected
+    /// exactly like [`Self::validate_run_token`]. Token values never appear in
+    /// errors or logs.
+    pub async fn validate_any_run_token(&self, token: &str) -> Result<Run, DbError> {
+        let presented = sha256_hex(token.as_bytes());
+        let row: Option<(String, Uuid, OffsetDateTime, Option<OffsetDateTime>)> = sqlx::query_as(
+            "SELECT token_hash, run_id, expires_at, revoked_at \
+             FROM run_tokens WHERE token_hash = $1",
+        )
+        .bind(&presented)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((stored_hash, run_id, expires_at, revoked_at)) = row else {
+            return Err(DbError::InvalidToken);
+        };
+        if !constant_time_eq(stored_hash.as_bytes(), presented.as_bytes()) {
+            return Err(DbError::InvalidToken);
+        }
+        if expires_at <= OffsetDateTime::now_utc() {
+            return Err(DbError::TokenExpired);
+        }
+        if revoked_at.is_some() {
+            return Err(DbError::TokenRevoked);
+        }
+        let run = self.get_run(run_id).await?;
+        if !matches!(
+            run.status,
+            RunStatus::Queued | RunStatus::Starting | RunStatus::Running
+        ) {
+            return Err(DbError::TokenRunTerminal(run_id));
+        }
+        Ok(run)
+    }
+
     /// Revoke every outstanding token for a run. Idempotent.
     pub async fn revoke_run_tokens(&self, run_id: Uuid) -> Result<u64, DbError> {
         let result = sqlx::query(

@@ -4,16 +4,18 @@
 //! three object-store clients. Batch 2 adds the Phase 0 worker (mock provider),
 //! source/manifest export packaging and secret/preview validation. Batch 3 adds
 //! the Postgres repository, the Docker container lifecycle and the thin queue
-//! orchestration. Later batches add the LLM proxy, HTTP API and export
-//! reconciliation.
+//! orchestration. Batch 4 adds the Unix-socket LLM proxy and the worker-side
+//! remote provider. Later batches add the HTTP API and export reconciliation.
 
 pub mod cli;
 pub mod config;
 pub mod db;
 pub mod docker;
 pub mod export;
+pub mod llm_proxy;
 pub mod metrics;
 pub mod queue;
+pub mod remote_provider;
 pub mod s3;
 pub mod secrets;
 pub mod tasks;

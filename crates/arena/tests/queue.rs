@@ -19,6 +19,7 @@ use lmhub_arena::db::{
     MAX_LIST_LIMIT,
 };
 use lmhub_arena::docker::{DockerRuntime, LaunchSpec, RUN_LABEL};
+use lmhub_arena::llm_proxy::{RepositoryAuthorizer, RunAuthorizer};
 use lmhub_arena::queue;
 use lmhub_arena::types::{
     scenario_from_run_id, AgentStatus, ArenaStatus, BuildStatus, ExportState, PreviewStatus,
@@ -28,7 +29,7 @@ use rust_decimal::Decimal;
 use serde_json::json;
 use sqlx::types::Uuid;
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use time::OffsetDateTime;
 
@@ -652,6 +653,143 @@ async fn run_tokens_are_hashed_expiring_and_revocable() {
             .await,
         Err(DbError::RunNotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn run_tokens_are_validated_without_a_run_id() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let outcome = repo
+        .create_arena(
+            new_arena(
+                &[
+                    ("openai", "gpt-5.5", "high"),
+                    ("anthropic", "claude-x", "high"),
+                ],
+                1,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    let first = outcome.runs()[0].clone();
+    let second = outcome.runs()[1].clone();
+    let first_token = repo
+        .create_run_token(uuid_of(&first), Duration::from_secs(60))
+        .await
+        .unwrap();
+    let second_token = repo
+        .create_run_token(uuid_of(&second), Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        repo.validate_any_run_token(&first_token.token)
+            .await
+            .unwrap()
+            .id,
+        first.id
+    );
+    assert_eq!(
+        repo.validate_any_run_token(&second_token.token)
+            .await
+            .unwrap()
+            .id,
+        second.id
+    );
+    assert!(matches!(
+        repo.validate_any_run_token("not-the-token").await,
+        Err(DbError::InvalidToken)
+    ));
+
+    sqlx::query("UPDATE run_tokens SET expires_at = now() - interval '1 second' WHERE run_id = $1")
+        .bind(uuid_of(&first))
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.validate_any_run_token(&first_token.token).await,
+        Err(DbError::TokenExpired)
+    ));
+    sqlx::query("UPDATE run_tokens SET expires_at = now() + interval '1 hour' WHERE run_id = $1")
+        .bind(uuid_of(&first))
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    assert_eq!(repo.revoke_run_tokens(uuid_of(&first)).await.unwrap(), 1);
+    assert!(matches!(
+        repo.validate_any_run_token(&first_token.token).await,
+        Err(DbError::TokenRevoked)
+    ));
+
+    let claimed = repo.claim_run().await.unwrap().unwrap();
+    let active = repo
+        .create_run_token(uuid_of(&claimed), Duration::from_secs(60))
+        .await
+        .unwrap();
+    repo.mark_running(
+        uuid_of(&claimed),
+        RunContainerRef {
+            container_id: "ctr-token-only",
+            volume_name: "vol-token-only",
+        },
+    )
+    .await
+    .unwrap();
+    // Every production terminal path also revokes the token. Mutate the status
+    // directly here so the run-status guard is exercised in isolation rather
+    // than being shadowed by the revocation check.
+    sqlx::query("UPDATE runs SET status = 'finished' WHERE id = $1")
+        .bind(uuid_of(&claimed))
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.validate_any_run_token(&active.token).await,
+        Err(DbError::TokenRunTerminal(_))
+    ));
+}
+
+#[tokio::test]
+async fn repository_authorizer_resolves_the_run_and_arena_budget() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let outcome = repo
+        .create_arena(new_arena(&[("openai", "gpt-5.5", "high")], 1), None)
+        .await
+        .unwrap();
+    let run = outcome.runs()[0].clone();
+    let token = repo
+        .create_run_token(uuid_of(&run), Duration::from_secs(60))
+        .await
+        .unwrap();
+    let authorizer = RepositoryAuthorizer::new(Arc::new(repo.clone()));
+
+    let authorized = authorizer.authorize(&token.token).await.unwrap();
+    assert_eq!(authorized.run.id, run.id);
+    assert_eq!(authorized.provider_id, "openai");
+    assert_eq!(authorized.model_id, "gpt-5.5");
+    assert_eq!(authorized.reasoning, "high");
+    assert_eq!(authorized.arena_id, run.arena_id);
+    let budget = authorized.budget_remaining.unwrap();
+    assert!((budget - 5.0).abs() < 1e-9, "budget was {budget}");
+
+    // Persisted run costs reduce the remaining budget without inventing a
+    // value for unpriced runs (they are simply absent from the sum).
+    sqlx::query("UPDATE runs SET cost_usd = 4.25 WHERE id = $1")
+        .bind(uuid_of(&run))
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    let authorized = authorizer.authorize(&token.token).await.unwrap();
+    let budget = authorized.budget_remaining.unwrap();
+    assert!((budget - 0.75).abs() < 1e-9, "budget was {budget}");
+
+    assert!(authorizer.authorize("not-the-token").await.is_err());
 }
 
 #[tokio::test]

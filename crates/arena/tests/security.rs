@@ -692,6 +692,517 @@ async fn agent_commands_can_write_configured_home_and_tmpdir_when_root() {
 
 /// Root-only: the test/tooling entrypoint must not sweep sibling UID-1001
 /// children in the same test process.
+#[cfg(unix)]
+mod llm_proxy_tests {
+    use super::*;
+    use lmhub_arena::llm_proxy::{
+        serve_uds, AuthorizeError, AuthorizedRun, ErrorEnvelope, ProxyState, RunAuthorizer,
+        LLM_ROUTE, MAX_REQUEST_TOKENS, SOCKET_MODE,
+    };
+    use lmhub_arena::remote_provider::RemoteProvider;
+    use lmhub_arena::types::{ExportState, Run, RunStatus};
+    use lmhub_core::{
+        ChatRequest, ChatResponse, CoreError, Provider, ProviderCaps, ReasoningLevel, StopReason,
+        ToolCallRequest, Usage,
+    };
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct ProxyHarness {
+        _dir: tempfile::TempDir,
+        socket: PathBuf,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for ProxyHarness {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn spawn_proxy_at(
+        dir: tempfile::TempDir,
+        socket: PathBuf,
+        state: ProxyState,
+    ) -> ProxyHarness {
+        let server_path = socket.clone();
+        let server = tokio::spawn(async move {
+            if let Err(error) = serve_uds(&server_path, state).await {
+                panic!("llm proxy failed to start: {error}");
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(metadata) = std::fs::metadata(&socket) {
+                if metadata.file_type().is_socket()
+                    && metadata.permissions().mode() & 0o777 == SOCKET_MODE
+                {
+                    return ProxyHarness {
+                        _dir: dir,
+                        socket,
+                        server,
+                    };
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("llm proxy socket {socket:?} did not become ready");
+    }
+
+    async fn spawn_proxy(state: ProxyState) -> ProxyHarness {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("llm.sock");
+        spawn_proxy_at(dir, socket, state).await
+    }
+
+    fn test_run() -> Run {
+        Run {
+            id: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0".into(),
+            arena_id: "5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d".into(),
+            export_run_id: "website_2026-12-01T12-00-00-000Z".into(),
+            provider_id: "fake".into(),
+            model_id: "model-1".into(),
+            reasoning: "high".into(),
+            repetition: 1,
+            attempt: 1,
+            status: RunStatus::Running,
+            agent_status: None,
+            build_status: None,
+            preview_status: None,
+            created_at: "2026-12-01T12:00:00.000Z".into(),
+            started_at: Some("2026-12-01T12:00:01.000Z".into()),
+            finished_at: None,
+            queue_ms: Some(1_000),
+            agent_ms: None,
+            install_ms: None,
+            build_ms: None,
+            screenshot_ms: None,
+            tokens: None,
+            cost_usd: None,
+            tool_stats: None,
+            error_kind: None,
+            error_message: None,
+            container_id: None,
+            volume_name: None,
+            export_state: ExportState::Pending,
+            preview_available: false,
+            retry_of: None,
+        }
+    }
+
+    struct FakeAuthorizer {
+        token: String,
+        authorized: AuthorizedRun,
+    }
+
+    #[async_trait::async_trait]
+    impl RunAuthorizer for FakeAuthorizer {
+        async fn authorize(&self, token: &str) -> Result<AuthorizedRun, AuthorizeError> {
+            if token == self.token {
+                Ok(self.authorized.clone())
+            } else {
+                Err(AuthorizeError::InvalidToken)
+            }
+        }
+    }
+
+    struct TestProvider {
+        response: Result<ChatResponse, CoreError>,
+        calls: AtomicUsize,
+    }
+
+    impl TestProvider {
+        fn success() -> Arc<Self> {
+            Arc::new(Self {
+                response: Ok(ChatResponse {
+                    text: "answer through the proxy".into(),
+                    thinking: Some("thinking".into()),
+                    tool_calls: vec![ToolCallRequest {
+                        id: "call-1".into(),
+                        name: "write_file".into(),
+                        arguments: json!({"path": "app/page.tsx", "content": "<main/>"}),
+                    }],
+                    usage: Usage {
+                        input_tokens: 1_200,
+                        output_tokens: 300,
+                        reasoning_tokens: Some(20),
+                        cache_read_tokens: Some(400),
+                        cache_write_tokens: None,
+                    },
+                    stop_reason: StopReason::ToolUse,
+                    raw_assistant_message: Some(json!({
+                        "role": "assistant",
+                        "content": [{"type": "thinking", "signature": "sig-1"}],
+                    })),
+                    warnings: vec!["one retry".into()],
+                    duration_ms: 7,
+                }),
+                calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn failing(message: &str) -> Arc<Self> {
+            Arc::new(Self {
+                response: Err(CoreError::Provider(message.into())),
+                calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for TestProvider {
+        fn id(&self) -> &str {
+            "fake"
+        }
+        fn display_name(&self) -> &str {
+            "Fake"
+        }
+        fn provider_type(&self) -> &str {
+            "test"
+        }
+        fn api_key_env(&self) -> &str {
+            "FAKE_API_KEY"
+        }
+        fn caps(&self) -> ProviderCaps {
+            ProviderCaps {
+                tool_calls: true,
+                reasoning: true,
+                prompt_caching: true,
+            }
+        }
+        async fn list_models_api(&self) -> lmhub_core::Result<Option<Vec<String>>> {
+            Ok(None)
+        }
+        async fn chat(&self, _request: &ChatRequest) -> lmhub_core::Result<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match &self.response {
+                Ok(response) => Ok(response.clone()),
+                Err(CoreError::Provider(message)) => Err(CoreError::Provider(message.clone())),
+                Err(CoreError::Timeout) => Err(CoreError::Timeout),
+                Err(other) => Err(CoreError::Other(other.to_string())),
+            }
+        }
+    }
+
+    fn proxy_state(
+        token: &str,
+        budget_remaining: Option<f64>,
+        provider: Arc<TestProvider>,
+    ) -> ProxyState {
+        let providers: std::collections::HashMap<String, Arc<dyn Provider>> =
+            std::collections::HashMap::from([("fake".to_string(), provider as Arc<dyn Provider>)]);
+        let authorized = AuthorizedRun {
+            provider_id: "fake".into(),
+            model_id: "model-1".into(),
+            reasoning: "high".into(),
+            arena_id: "5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d".into(),
+            budget_remaining,
+            run: test_run(),
+        };
+        ProxyState::new(
+            providers,
+            Arc::new(FakeAuthorizer {
+                token: token.into(),
+                authorized,
+            }),
+        )
+    }
+
+    fn request() -> ChatRequest {
+        ChatRequest::new("model-1", "system")
+            .with_reasoning(ReasoningLevel::High)
+            .with_max_tokens(512)
+    }
+
+    fn client(socket: &Path) -> reqwest::Client {
+        reqwest::Client::builder()
+            .unix_socket(socket.to_path_buf())
+            .build()
+            .unwrap()
+    }
+
+    async fn post_bytes(
+        client: &reqwest::Client,
+        token: Option<&str>,
+        body: Vec<u8>,
+    ) -> reqwest::Response {
+        let mut request = client
+            .post(format!("http://localhost{LLM_ROUTE}"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        request.send().await.unwrap()
+    }
+
+    async fn post_request(
+        client: &reqwest::Client,
+        token: Option<&str>,
+        request: &ChatRequest,
+    ) -> reqwest::Response {
+        post_bytes(client, token, serde_json::to_vec(request).unwrap()).await
+    }
+
+    async fn error_envelope(response: reqwest::Response) -> (reqwest::StatusCode, ErrorEnvelope) {
+        let status = response.status();
+        let bytes = response.bytes().await.unwrap();
+        let envelope: ErrorEnvelope = serde_json::from_slice(&bytes).unwrap();
+        (status, envelope)
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_missing_and_wrong_tokens() {
+        let harness = spawn_proxy(proxy_state("good-token", None, TestProvider::success())).await;
+        let client = client(&harness.socket);
+
+        let (status, envelope) =
+            error_envelope(post_request(&client, None, &request()).await).await;
+        assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(envelope.error.code, "unauthorized");
+
+        let (status, envelope) =
+            error_envelope(post_request(&client, Some("wrong-token"), &request()).await).await;
+        assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(envelope.error.code, "unauthorized");
+        assert!(!envelope.error.message.contains("wrong-token"));
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_model_and_reasoning_mismatches() {
+        let provider = TestProvider::success();
+        let harness = spawn_proxy(proxy_state("good-token", None, provider.clone())).await;
+        let client = client(&harness.socket);
+
+        let mut wrong_model = request();
+        wrong_model.model = "other-model".into();
+        let (status, envelope) =
+            error_envelope(post_request(&client, Some("good-token"), &wrong_model).await).await;
+        assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(envelope.error.code, "model_mismatch");
+
+        let mut wrong_reasoning = request();
+        wrong_reasoning.reasoning = ReasoningLevel::Low;
+        let (status, envelope) =
+            error_envelope(post_request(&client, Some("good-token"), &wrong_reasoning).await).await;
+        assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(envelope.error.code, "reasoning_mismatch");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_unsafe_max_tokens() {
+        let harness = spawn_proxy(proxy_state("good-token", None, TestProvider::success())).await;
+        let client = client(&harness.socket);
+
+        for max_tokens in [0, MAX_REQUEST_TOKENS + 1] {
+            let mut request = request();
+            request.max_tokens = max_tokens;
+            let (status, envelope) =
+                error_envelope(post_request(&client, Some("good-token"), &request).await).await;
+            assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(envelope.error.code, "max_tokens_exceeded");
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_a_run_whose_provider_is_not_configured() {
+        let authorized = AuthorizedRun {
+            provider_id: "missing-provider".into(),
+            model_id: "model-1".into(),
+            reasoning: "high".into(),
+            arena_id: "5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d".into(),
+            budget_remaining: None,
+            run: test_run(),
+        };
+        let state = ProxyState::new(
+            std::collections::HashMap::new(),
+            Arc::new(FakeAuthorizer {
+                token: "good-token".into(),
+                authorized,
+            }),
+        );
+        let harness = spawn_proxy(state).await;
+        let (status, envelope) = error_envelope(
+            post_request(&client(&harness.socket), Some("good-token"), &request()).await,
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(envelope.error.code, "unknown_provider");
+        assert!(envelope.error.message.contains("missing-provider"));
+    }
+
+    #[tokio::test]
+    async fn proxy_success_preserves_tool_calls_and_raw_provider_state() {
+        let harness = spawn_proxy(proxy_state("good-token", None, TestProvider::success())).await;
+        let response = post_request(&client(&harness.socket), Some("good-token"), &request()).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: ChatResponse = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        assert_eq!(body.text, "answer through the proxy");
+        assert_eq!(body.stop_reason, StopReason::ToolUse);
+        assert_eq!(body.tool_calls.len(), 1);
+        assert_eq!(body.tool_calls[0].name, "write_file");
+        assert_eq!(
+            body.raw_assistant_message,
+            Some(json!({
+                "role": "assistant",
+                "content": [{"type": "thinking", "signature": "sig-1"}],
+            }))
+        );
+        assert_eq!(body.usage.cache_read_tokens, Some(400));
+    }
+
+    #[tokio::test]
+    async fn proxy_maps_provider_errors_to_stable_kinds() {
+        let harness = spawn_proxy(proxy_state(
+            "good-token",
+            None,
+            TestProvider::failing("upstream exploded"),
+        ))
+        .await;
+        let (status, envelope) = error_envelope(
+            post_request(&client(&harness.socket), Some("good-token"), &request()).await,
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY);
+        assert_eq!(envelope.error.code, "provider_api");
+        assert!(!envelope.error.message.contains("good-token"));
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_an_exhausted_arena_budget() {
+        let provider = TestProvider::success();
+        let harness = spawn_proxy(proxy_state("good-token", Some(0.0), provider.clone())).await;
+        let (status, envelope) = error_envelope(
+            post_request(&client(&harness.socket), Some("good-token"), &request()).await,
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(envelope.error.code, "budget_exceeded");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn proxy_rate_limits_per_run() {
+        let state =
+            proxy_state("good-token", None, TestProvider::success()).with_rate_limit_per_minute(1);
+        let harness = spawn_proxy(state).await;
+        let client = client(&harness.socket);
+
+        let first = post_request(&client, Some("good-token"), &request()).await;
+        assert_eq!(first.status(), reqwest::StatusCode::OK);
+        let (status, envelope) =
+            error_envelope(post_request(&client, Some("good-token"), &request()).await).await;
+        assert_eq!(status, reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(envelope.error.code, "rate_limited");
+    }
+
+    #[tokio::test]
+    async fn proxy_enforces_the_body_limit_before_provider_calls() {
+        let provider = TestProvider::success();
+        let state = proxy_state("good-token", None, provider.clone()).with_max_body_bytes(64);
+        let harness = spawn_proxy(state).await;
+        let (status, envelope) = error_envelope(
+            post_bytes(
+                &client(&harness.socket),
+                Some("good-token"),
+                vec![b'x'; 256],
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(envelope.error.code, "body_too_large");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn proxy_socket_is_0660_and_replaces_a_stale_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("llm.sock");
+        // Leave a dead socket behind exactly like a crashed backend would.
+        let stale = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        drop(stale);
+        assert!(socket.exists());
+
+        let harness = spawn_proxy_at(
+            dir,
+            socket.clone(),
+            proxy_state("good-token", None, TestProvider::success()),
+        )
+        .await;
+        let metadata = std::fs::metadata(&harness.socket).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, SOCKET_MODE);
+        let response = post_request(&client(&harness.socket), Some("good-token"), &request()).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn remote_provider_round_trips_against_the_uds_proxy() {
+        let harness = spawn_proxy(proxy_state("remote-token", None, TestProvider::success())).await;
+        let provider = RemoteProvider::new(
+            harness.socket.clone(),
+            "remote-token".into(),
+            "fake".into(),
+            ModelInfo::bare("model-1"),
+            ProviderCaps {
+                tool_calls: true,
+                reasoning: true,
+                prompt_caching: true,
+            },
+        );
+        assert_eq!(provider.id(), "fake");
+        assert_eq!(provider.api_key_env(), "ARENA_PROXY");
+        assert!(!provider.requires_credentials());
+        assert!(!format!("{provider:?}").contains("remote-token"));
+
+        let response = provider.chat(&request()).await.unwrap();
+        assert_eq!(response.text, "answer through the proxy");
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(
+            response.raw_assistant_message,
+            Some(json!({
+                "role": "assistant",
+                "content": [{"type": "thinking", "signature": "sig-1"}],
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_provider_preserves_provider_error_kinds_and_never_echoes_the_token() {
+        let harness = spawn_proxy(proxy_state(
+            "remote-token",
+            None,
+            TestProvider::failing("upstream exploded"),
+        ))
+        .await;
+        let provider = RemoteProvider::new(
+            harness.socket.clone(),
+            "remote-token".into(),
+            "fake".into(),
+            ModelInfo::bare("model-1"),
+            ProviderCaps::default(),
+        );
+        let error = provider.chat(&request()).await.unwrap_err();
+        assert_eq!(error.kind(), "provider_api");
+        assert!(!error.to_string().contains("remote-token"));
+
+        let unreachable = RemoteProvider::new(
+            harness.socket.with_file_name("missing.sock"),
+            "remote-token".into(),
+            "fake".into(),
+            ModelInfo::bare("model-1"),
+            ProviderCaps::default(),
+        );
+        let error = unreachable.chat(&request()).await.unwrap_err();
+        assert_eq!(error.kind(), "http_transport");
+        assert!(!error.to_string().contains("remote-token"));
+        assert!(!format!("{unreachable:?}").contains("remote-token"));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn run_worker_with_root_does_not_sweep_sibling_uid_children_when_root() {

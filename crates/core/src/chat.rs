@@ -230,7 +230,11 @@ impl ChatMessage {
 }
 
 /// Request for one completion turn.
-#[derive(Debug, Clone)]
+///
+/// `Serialize`/`Deserialize` exist for the arena's internal LLM proxy: the
+/// worker sends exactly this document over the Unix socket and the backend
+/// hands it to the native provider adapter unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatRequest {
     pub model: String,
     pub system: String,
@@ -374,6 +378,104 @@ mod tests {
         );
         assert_eq!(ReasoningLevel::parse_effort("turbo"), None);
     }
+
+    fn request_with_provider_state() -> ChatRequest {
+        let tool_call = ToolCallRequest {
+            id: "call_1".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path": "app/page.tsx", "content": "<main/>"}),
+        };
+        ChatRequest {
+            model: "gpt-5.5".into(),
+            system: "You are a precise static-site engineer.".into(),
+            messages: vec![
+                ChatMessage::user("Build the site."),
+                ChatMessage::assistant_with_tool_calls(
+                    "writing",
+                    vec![tool_call],
+                    Some(serde_json::json!({
+                        "provider": "anthropic",
+                        "content": [{"type": "thinking", "signature": "sig-123"}],
+                    })),
+                ),
+                ChatMessage::named_tool_result("call_1", "write_file", "ok", false),
+            ],
+            tools: vec![ToolSpec {
+                name: "write_file".into(),
+                description: "Write one file.".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }],
+            reasoning: ReasoningLevel::High,
+            max_tokens: 16_384,
+            thinking_budget: Some(8_192),
+            enable_prompt_cache: true,
+        }
+    }
+
+    #[test]
+    fn chat_request_round_trips_json_with_tools_and_provider_state() {
+        let request = request_with_provider_state();
+        let json = serde_json::to_string(&request).unwrap();
+        let decoded: ChatRequest = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(decoded.model, request.model);
+        assert_eq!(decoded.system, request.system);
+        assert_eq!(decoded.reasoning, ReasoningLevel::High);
+        assert_eq!(decoded.max_tokens, 16_384);
+        assert_eq!(decoded.thinking_budget, Some(8_192));
+        assert_eq!(decoded.messages.len(), 3);
+        assert_eq!(decoded.messages[1].tool_calls.len(), 1);
+        assert_eq!(decoded.messages[1].tool_calls[0].name, "write_file");
+        assert_eq!(
+            decoded.messages[1].provider_state,
+            request.messages[1].provider_state
+        );
+        assert_eq!(decoded.messages[2].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(decoded.tools[0].name, "write_file");
+    }
+
+    #[test]
+    fn chat_response_round_trips_json_with_raw_state_usage_and_stop_reason() {
+        let response = ChatResponse {
+            text: "done".into(),
+            thinking: Some("considered the layout".into()),
+            tool_calls: vec![ToolCallRequest {
+                id: "call_2".into(),
+                name: "run_command".into(),
+                arguments: serde_json::json!({"argv": ["node", "-v"]}),
+            }],
+            usage: Usage {
+                input_tokens: 120_000,
+                output_tokens: 18_000,
+                reasoning_tokens: Some(2_000),
+                cache_read_tokens: Some(40_000),
+                cache_write_tokens: None,
+            },
+            stop_reason: StopReason::ToolUse,
+            raw_assistant_message: Some(serde_json::json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "done"}],
+                "signature": "sig-456",
+            })),
+            warnings: vec!["provider retried once".into()],
+            duration_ms: 1_234,
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        let decoded: ChatResponse = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(decoded.text, response.text);
+        assert_eq!(decoded.thinking, response.thinking);
+        assert_eq!(decoded.tool_calls.len(), 1);
+        assert_eq!(decoded.tool_calls[0].name, "run_command");
+        assert_eq!(decoded.usage, response.usage);
+        assert_eq!(decoded.stop_reason, StopReason::ToolUse);
+        assert_eq!(
+            decoded.raw_assistant_message,
+            response.raw_assistant_message
+        );
+        assert_eq!(decoded.warnings, response.warnings);
+        assert_eq!(decoded.duration_ms, response.duration_ms);
+    }
 }
 
 /// One incremental piece of a streamed completion (UI-facing only).
@@ -397,7 +499,12 @@ pub enum ChatStreamItem {
 }
 
 /// Response for one completion turn.
-#[derive(Debug, Clone)]
+///
+/// Serialized by the arena proxy and deserialized by the worker's
+/// `RemoteProvider`. `raw_assistant_message` and the history-side
+/// `ChatMessage::provider_state` must survive this round-trip verbatim so
+/// signed/opaque provider blocks keep their wire fidelity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatResponse {
     pub text: String,
     /// Chain-of-thought / reasoning summary if the provider exposes one.

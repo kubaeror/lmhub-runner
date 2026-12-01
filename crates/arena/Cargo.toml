@@ -10,7 +10,15 @@ lmhub-core = { workspace = true }
 lmhub-agent = { workspace = true }
 lmhub-sandbox = { workspace = true }
 
-tokio = { workspace = true }
+# Internal LLM proxy (Unix-socket HTTP/1) and the worker-side RemoteProvider.
+axum = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+tower = { workspace = true }
+reqwest = { workspace = true }
+
+tokio = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
@@ -47,3 +55,6 @@ libc = "0.2"
 # HTTP/file resolution is disabled: the mirror has no external references.
 jsonschema = { version = "0.64", default-features = false }
 tempfile = "3"
+# Captures the proxy's tracing output so the no-token-in-logs test can assert
+# on exactly what production writes.
+tracing-subscriber = { workspace = true }
