@@ -94,14 +94,22 @@ pub async fn run_worker(spec_path: &Path) -> Result<(), WorkerError> {
     if euid != 0 {
         return Err(WorkerError::RequiresRoot { euid });
     }
-    run_worker_with_root(spec_path, Path::new(DEFAULT_WORK_ROOT)).await
+    run_worker_inner(spec_path, Path::new(DEFAULT_WORK_ROOT), true).await
 }
 
 /// Run the worker against an explicit root. This is the **test/tooling**
-/// entrypoint and intentionally bypasses the production root requirement;
-/// `run_worker_with_root` still only drops UID/GID when the effective user is
-/// root.
+/// entrypoint: it bypasses both the production root requirement and the
+/// production-only agent process sweep, so root CI tests cannot kill sibling
+/// tests' UID-1001 children.
 pub async fn run_worker_with_root(spec_path: &Path, work_root: &Path) -> Result<(), WorkerError> {
+    run_worker_inner(spec_path, work_root, false).await
+}
+
+async fn run_worker_inner(
+    spec_path: &Path,
+    work_root: &Path,
+    sweep_agent_processes: bool,
+) -> Result<(), WorkerError> {
     let spec = read_spec_when_ready(spec_path, SPEC_WAIT_TIMEOUT).await?;
     // Defense in depth: the run token is not a provider/S3/DB secret, but if
     // an adapter ever echoes it the redaction engine now catches it too.
@@ -209,7 +217,9 @@ pub async fn run_worker_with_root(spec_path: &Path, work_root: &Path) -> Result<
         return Err(WorkerError::Persistence(error.clone()));
     }
     if run_as_uid.is_some() {
-        kill_agent_processes(spec.agent_uid).await;
+        if sweep_agent_processes {
+            kill_agent_processes(spec.agent_uid).await;
+        }
         chown_tree(&layout.workspace, run_as_uid, run_as_gid);
     }
 
@@ -278,38 +288,72 @@ fn prepare_layout(work_root: &Path) -> Result<WorkerLayout, WorkerError> {
 
 /// Wait for the backend's archive copy to settle, then parse it. The copy is
 /// not atomic: the size must be stable across two polls before the first read,
-/// and a partial parse retries until the deadline. The spec is unlinked only
-/// after a successful parse.
+/// and a partial parse retries until the deadline. The spec is unlinked after
+/// a successful parse; on terminal timeout/parse/read failure the partial file
+/// is removed before returning because it contains the run token.
 async fn read_spec_when_ready(path: &Path, timeout: Duration) -> Result<RunSpecFile, WorkerError> {
     let deadline = Instant::now() + timeout;
     let mut last_parse_error: Option<String> = None;
     loop {
-        if let Ok(first) = std::fs::metadata(path) {
-            let first_len = first.len();
-            sleep(SPEC_POLL_INTERVAL).await;
-            if let Ok(second) = std::fs::metadata(path) {
-                if second.len() == first_len {
-                    let bytes = std::fs::read(path).map_err(|source| WorkerError::SpecRead {
-                        path: path.to_path_buf(),
-                        source,
-                    })?;
-                    match serde_json::from_slice::<RunSpecFile>(&bytes) {
-                        Ok(spec) => {
-                            std::fs::remove_file(path).map_err(|source| {
-                                WorkerError::SpecUnlink {
+        match std::fs::metadata(path) {
+            Ok(first) => {
+                let first_len = first.len();
+                sleep(SPEC_POLL_INTERVAL).await;
+                match std::fs::metadata(path) {
+                    Ok(second) if second.len() == first_len => {
+                        let bytes = match std::fs::read(path) {
+                            Ok(bytes) => bytes,
+                            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                                // The file vanished between metadata and read;
+                                // keep polling until the deadline.
+                                Vec::new()
+                            }
+                            Err(source) => {
+                                remove_partial_spec(path);
+                                return Err(WorkerError::SpecRead {
                                     path: path.to_path_buf(),
                                     source,
+                                });
+                            }
+                        };
+                        if !bytes.is_empty() {
+                            match serde_json::from_slice::<RunSpecFile>(&bytes) {
+                                Ok(spec) => {
+                                    std::fs::remove_file(path).map_err(|source| {
+                                        WorkerError::SpecUnlink {
+                                            path: path.to_path_buf(),
+                                            source,
+                                        }
+                                    })?;
+                                    return Ok(spec);
                                 }
-                            })?;
-                            return Ok(spec);
+                                Err(error) => last_parse_error = Some(error.to_string()),
+                            }
                         }
-                        Err(error) => last_parse_error = Some(error.to_string()),
+                    }
+                    Ok(_) => {}
+                    Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        remove_partial_spec(path);
+                        return Err(WorkerError::SpecRead {
+                            path: path.to_path_buf(),
+                            source,
+                        });
                     }
                 }
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                remove_partial_spec(path);
+                return Err(WorkerError::SpecRead {
+                    path: path.to_path_buf(),
+                    source,
+                });
             }
         }
 
         if Instant::now() >= deadline {
+            remove_partial_spec(path);
             return match last_parse_error {
                 Some(error) => Err(WorkerError::SpecJson(error)),
                 None => Err(WorkerError::SpecTimeout {
@@ -320,6 +364,21 @@ async fn read_spec_when_ready(path: &Path, timeout: Duration) -> Result<RunSpecF
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         sleep(SPEC_POLL_INTERVAL.min(remaining.max(Duration::from_millis(1)))).await;
+    }
+}
+
+/// Best-effort removal of a partial/invalid spec. Never logs the token.
+fn remove_partial_spec(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => tracing::warn!(
+            path = %path.display(),
+            "removed partial worker spec after a failed read/parse"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(
+            path = %path.display(),
+            "could not remove partial worker spec: {error}"
+        ),
     }
 }
 
@@ -1004,8 +1063,16 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn process_alive_non_zombie(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|status| parse_proc_status(&status))
+            .is_some_and(|status| !status.zombie)
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn process_sweep_spares_non_descendant_uid_decoy_when_root() {
+    async fn process_sweep_kills_descendant_and_spares_decoy_when_root() {
         if effective_uid() != 0 || std::process::id() == 1 {
             return;
         }
@@ -1025,26 +1092,48 @@ mod tests {
 
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::CommandExt;
+        const SWEEP_UID: u32 = 42_424;
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        // Controlled descendant: a direct UID-42424 child of this test.
+        let mut descendant = {
+            let mut cmd = std::process::Command::new("python3");
+            cmd.arg("-c").arg("import time; time.sleep(60)");
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setgid(SWEEP_UID) != 0 || libc::setuid(SWEEP_UID) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            cmd.spawn().expect("spawn descendant")
+        };
+
+        // Non-descendant decoy: same UID, double-forked and reparented away.
         let pidfile = dir.path().join("decoy.pid");
         let script = format!(
             "import os,time\npid=os.fork()\nif pid==0:\n    open({:?},'w').write(str(os.getpid()))\n    time.sleep(60)\nelse:\n    os._exit(0)\n",
             pidfile.to_string_lossy()
         );
-        let mut cmd = std::process::Command::new("python3");
-        cmd.arg("-c").arg(script);
+        let mut launcher = std::process::Command::new("python3");
+        launcher.arg("-c").arg(script);
         unsafe {
-            cmd.pre_exec(|| {
-                if libc::setgid(1001) != 0 || libc::setuid(1001) != 0 {
+            launcher.pre_exec(|| {
+                if libc::setgid(SWEEP_UID) != 0 || libc::setuid(SWEEP_UID) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
             });
         }
-        let status = cmd.status().unwrap();
-        assert!(status.success(), "decoy launcher failed");
-
+        assert!(
+            launcher.status().unwrap().success(),
+            "decoy launcher failed"
+        );
         let mut decoy = None;
         for _ in 0..100 {
             if let Ok(text) = std::fs::read_to_string(&pidfile) {
@@ -1056,21 +1145,36 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let decoy = decoy.expect("decoy pid file");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::thread::sleep(Duration::from_millis(100));
 
-        kill_agent_processes(1001).await;
-        let alive = unsafe { libc::kill(decoy as i32, 0) } == 0;
+        kill_agent_processes(SWEEP_UID).await;
+
+        let mut descendant_exited = false;
+        for _ in 0..100 {
+            if let Some(status) = descendant.try_wait().unwrap() {
+                descendant_exited = true;
+                assert!(!status.success(), "SIGKILL must not report success");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let decoy_alive = process_alive_non_zombie(decoy);
         unsafe {
             libc::kill(decoy as i32, libc::SIGKILL);
         }
+        if !descendant_exited {
+            let _ = descendant.kill();
+            let _ = descendant.wait();
+        }
+        assert!(descendant_exited, "descendant process was not swept");
         assert!(
-            alive,
-            "a UID-1001 process outside the worker tree must survive the sweep"
+            decoy_alive,
+            "a UID-42424 process outside the worker tree must survive the sweep"
         );
     }
 
     #[tokio::test]
-    async fn spec_is_unlinked_only_after_a_successful_parse() {
+    async fn spec_is_unlinked_after_success_and_cleaned_on_failure() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spec.json");
         std::fs::write(&path, serde_json::to_vec(&spec()).unwrap()).unwrap();
@@ -1086,7 +1190,18 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, WorkerError::SpecJson(_)), "{err}");
-        assert!(bad.exists(), "a partial/invalid spec must not be unlinked");
+        assert!(
+            !bad.exists(),
+            "a token-bearing partial spec must be removed on terminal failure"
+        );
+
+        let parent_file = dir.path().join("not-a-directory");
+        std::fs::write(&parent_file, "x").unwrap();
+        let blocked = parent_file.join("spec.json");
+        let err = read_spec_when_ready(&blocked, Duration::from_millis(150))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WorkerError::SpecRead { .. }), "{err}");
     }
 
     #[test]

@@ -689,3 +689,54 @@ async fn agent_commands_can_write_configured_home_and_tmpdir_when_root() {
     assert!(home.join("home.txt").is_file());
     assert!(tmp.join("tmp.txt").is_file());
 }
+
+/// Root-only: the test/tooling entrypoint must not sweep sibling UID-1001
+/// children in the same test process.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_worker_with_root_does_not_sweep_sibling_uid_children_when_root() {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let probe = std::process::Command::new("python3")
+        .arg("--version")
+        .output();
+    if probe.map(|p| !p.status.success()).unwrap_or(true) {
+        return;
+    }
+
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg("-c").arg("import time; time.sleep(60)");
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setgid(1001) != 0 || libc::setuid(1001) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn sibling UID-1001 child");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let root = tempfile::tempdir().unwrap();
+    let spec_path = write_spec(root.path(), &mock_spec("Sibling isolation test."));
+    run_worker_with_root(&spec_path, root.path()).await.unwrap();
+
+    let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
+    let zombie = status
+        .lines()
+        .find_map(|line| line.strip_prefix("State:"))
+        .is_some_and(|state| state.trim_start().starts_with('Z'));
+    let alive = unsafe { libc::kill(child.id() as i32, 0) } == 0;
+
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        alive && !zombie,
+        "run_worker_with_root swept a sibling UID-1001 child"
+    );
+}

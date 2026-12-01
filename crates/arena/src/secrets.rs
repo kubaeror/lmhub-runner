@@ -106,11 +106,11 @@ pub fn scan_bytes(bytes: &[u8]) -> Option<SecretKind> {
 fn contains_prefixed_run(
     haystack: &[u8],
     prefix: &str,
-    minimum: usize,
+    expected_len: usize,
     allowed: impl Fn(u8) -> bool,
 ) -> bool {
     for_each_prefixed_run(haystack, prefix, |run| {
-        run.len() >= minimum && run[..minimum].iter().copied().all(&allowed)
+        run.len() == expected_len && run.iter().copied().all(&allowed)
     })
 }
 
@@ -329,6 +329,8 @@ mod tests {
             ("task-runner and disk-usage and risk-assessment", None),
             ("sk-learn is a course, not a key", None),
             ("sk-image is a prompt prefix", None),
+            (concat!("AKIA", "IOSFODNN7EXAMPLElower"), None),
+            (concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789extra"), None),
         ] {
             assert_eq!(scan_text(value), expected, "value {value:?}");
         }
