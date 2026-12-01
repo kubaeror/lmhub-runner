@@ -134,8 +134,8 @@ pub struct HelperContainer {
 pub const DEFAULT_HELPER_GRACE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct StopFault {
-    run_id: Option<String>,
+struct Fault {
+    target: Option<String>,
     message: String,
 }
 
@@ -180,6 +180,8 @@ pub enum DockerError {
     ImagePull(String),
     #[error("injected Docker failure (test hook): {0}")]
     InjectedStopFailure(String),
+    #[error("injected archive download failure (test hook): {0}")]
+    InjectedDownloadFailure(String),
 }
 
 /// Connected Docker daemon plus worker defaults.
@@ -195,7 +197,10 @@ pub struct DockerRuntime {
     /// Test-only switch: makes `stop` fail like a daemon error would, so the
     /// queue's "cancel the DB row even if Docker stop fails" path is testable.
     /// `run_id = None` applies to every run.
-    stop_fault: Option<StopFault>,
+    stop_fault: Option<Fault>,
+    /// Test-only switch for a transient archive download failure on one
+    /// container (not its volume-recovery helper).
+    download_fault: Option<Fault>,
 }
 
 impl DockerRuntime {
@@ -217,6 +222,7 @@ impl DockerRuntime {
             socket_group: DEFAULT_SOCKET_GROUP.to_string(),
             helper_grace: DEFAULT_HELPER_GRACE,
             stop_fault: None,
+            download_fault: None,
         })
     }
 
@@ -271,8 +277,8 @@ impl DockerRuntime {
     /// Test-only fault injection for the stop path (all runs).
     #[doc(hidden)]
     pub fn with_stop_fault(mut self, message: impl Into<String>) -> Self {
-        self.stop_fault = Some(StopFault {
-            run_id: None,
+        self.stop_fault = Some(Fault {
+            target: None,
             message: message.into(),
         });
         self
@@ -285,8 +291,22 @@ impl DockerRuntime {
         run_id: impl Into<String>,
         message: impl Into<String>,
     ) -> Self {
-        self.stop_fault = Some(StopFault {
-            run_id: Some(run_id.into()),
+        self.stop_fault = Some(Fault {
+            target: Some(run_id.into()),
+            message: message.into(),
+        });
+        self
+    }
+
+    /// Test-only transient archive download failure for one container.
+    #[doc(hidden)]
+    pub fn with_download_fault_for_container(
+        mut self,
+        container_name: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        self.download_fault = Some(Fault {
+            target: Some(container_name.into()),
             message: message.into(),
         });
         self
@@ -568,7 +588,7 @@ impl DockerRuntime {
     ) -> Result<ContainerInfo, DockerError> {
         if let Some(fault) = &self.stop_fault {
             let applies = fault
-                .run_id
+                .target
                 .as_deref()
                 .is_none_or(|run_id| run_id == handle.run_id);
             if applies {
@@ -854,6 +874,15 @@ impl DockerRuntime {
         dest: &Path,
         max_bytes: u64,
     ) -> Result<PathBuf, DockerError> {
+        if let Some(fault) = &self.download_fault {
+            let applies = fault
+                .target
+                .as_deref()
+                .is_none_or(|name| name == handle.container_name);
+            if applies {
+                return Err(DockerError::InjectedDownloadFailure(fault.message.clone()));
+            }
+        }
         if dest.exists() {
             return Err(DockerError::DestinationExists(dest.to_path_buf()));
         }
