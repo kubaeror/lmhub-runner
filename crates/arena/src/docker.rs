@@ -73,6 +73,9 @@ pub struct LaunchSpec {
     /// Overrides the generated `arena-run-<run_id>` name. Used by the duplicate
     /// source recovery test; production leaves it `None`.
     pub container_name: Option<String>,
+    /// Test-only: create the `/work` volume without the run labels, modelling
+    /// an anonymous volume that is not listed by labeled-volume recovery.
+    pub label_volume: Option<bool>,
 }
 
 impl LaunchSpec {
@@ -89,6 +92,7 @@ impl LaunchSpec {
             socket_group: None,
             volume_name: None,
             container_name: None,
+            label_volume: None,
         }
     }
 }
@@ -407,7 +411,11 @@ impl DockerRuntime {
         ]);
         let volume = VolumeCreateRequest {
             name: Some(volume_name.clone()),
-            labels: Some(labels.clone()),
+            labels: if spec.label_volume.unwrap_or(true) {
+                Some(labels.clone())
+            } else {
+                None
+            },
             ..Default::default()
         };
         self.docker.create_volume(volume).await?;
@@ -714,10 +722,13 @@ impl DockerRuntime {
             .collect())
     }
 
-    /// Remove only helper containers older than [`Self::with_helper_grace`].
+    /// Remove only helper containers older than [`Self::with_helper_grace`]
+    /// (default 10 minutes, configurable for tests).
     ///
-    /// A slow/large export can legitimately keep a helper alive for minutes; a
-    /// concurrent reconciliation must never kill an in-flight helper.
+    /// This is an age-based safety net: a slow/large export can legitimately
+    /// keep a helper alive for minutes, so a concurrent reconciliation must not
+    /// kill an in-flight helper. Callers may still remove their own helper
+    /// explicitly after a download.
     pub async fn cleanup_helper_containers(&self) -> Result<Vec<String>, DockerError> {
         let now = unix_seconds(SystemTime::now());
         let helpers = self.list_helpers().await?;

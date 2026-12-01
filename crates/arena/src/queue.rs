@@ -196,6 +196,10 @@ pub async fn launch_claimed(
 /// Returns the local export directory. A non-zero worker exit code is an
 /// infrastructure failure (per the worker contract) and marks the run failed;
 /// the downloaded artifacts stay on disk for diagnosis.
+///
+/// If the container itself has disappeared, this marks the run failed and does
+/// not attempt volume recovery; a surviving labeled volume is left to
+/// [`recover`]/[`reconcile`].
 pub async fn finish_claimed(
     repo: &ArenaRepository,
     docker: &DockerRuntime,
@@ -278,6 +282,14 @@ pub async fn finish_claimed(
 /// `export_root` must be a writable directory (normally per-process or per-run
 /// storage). Every recovered path is returned in the report; Batch 5 uploads
 /// them and only then marks the run finished.
+///
+/// Residual boundaries:
+/// - multiple sources can yield multiple local copies for one run/volume;
+///   Batch 5 owns deduplication by run/volume identity;
+/// - per-run artifact/stop/removal errors are collected in
+///   [`RecoveryReport::errors`] and the pass continues;
+/// - DB and Docker *list* failures still propagate (the pass cannot make a safe
+///   decision without them).
 pub async fn recover(
     repo: &ArenaRepository,
     docker: &DockerRuntime,
@@ -342,6 +354,7 @@ pub async fn recover(
 
         let mut recovered_sources: Vec<(PathBuf, bool)> = Vec::new();
         let mut first_container: Option<&LabeledContainer> = None;
+        let mut first_started_container: Option<&LabeledContainer> = None;
         let mut first_volume: Option<&LabeledVolume> = None;
         let mut keep_containers: HashSet<String> = HashSet::new();
         let mut keep_volumes: HashSet<String> = HashSet::new();
@@ -357,6 +370,9 @@ pub async fn recover(
                 Ok(Some(path)) => {
                     if first_container.is_none() {
                         first_container = Some(container);
+                    }
+                    if first_started_container.is_none() && container_started(container) {
+                        first_started_container = Some(container);
                     }
                     recovered_sources.push((path, false));
                 }
@@ -395,6 +411,17 @@ pub async fn recover(
                     record_issue(&mut report, &run.id, &error.to_string(), permanent);
                     if permanent {
                         had_permanent = true;
+                        // The volume's own archive is invalid; do not let a
+                        // transient container keep a permanently bad volume.
+                        // Docker cannot remove an in-use volume, so the
+                        // container holding it is quarantined with it.
+                        keep_volumes.remove(&volume.name);
+                        for container in &run_containers {
+                            if container.handle.volume_name.as_deref() == Some(volume.name.as_str())
+                            {
+                                keep_containers.remove(&container.handle.container_name);
+                            }
+                        }
                     } else {
                         had_transient = true;
                         keep_volumes.insert(volume.name.clone());
@@ -411,30 +438,29 @@ pub async fn recover(
 
         if !recovered_sources.is_empty() {
             if run.status == RunStatus::Starting {
-                match first_container {
-                    Some(container) if container_started(container) => {
-                        let volume = container
-                            .handle
-                            .volume_name
-                            .clone()
-                            .or_else(|| run.volume_name.clone())
-                            .unwrap_or_default();
-                        repo.mark_running(
-                            run_id,
-                            RunContainerRef {
-                                container_id: &container.handle.container_id,
-                                volume_name: &volume,
-                            },
-                        )
-                        .await?;
-                    }
-                    _ => {
-                        // A created/never-started container's archive is not
-                        // proof the worker ran. Prefer the volume source when
-                        // it yielded artifacts.
-                        if let Some(volume) = first_volume {
-                            repo.mark_running_recovered(run_id, &volume.name).await?;
-                        }
+                if let Some(container) = first_started_container {
+                    let volume = container
+                        .handle
+                        .volume_name
+                        .clone()
+                        .or_else(|| run.volume_name.clone())
+                        .unwrap_or_default();
+                    repo.mark_running(
+                        run_id,
+                        RunContainerRef {
+                            container_id: &container.handle.container_id,
+                            volume_name: &volume,
+                        },
+                    )
+                    .await?;
+                } else if let Some(volume) = first_volume {
+                    repo.mark_running_recovered(run_id, &volume.name).await?;
+                } else if let Some(container) = first_container {
+                    // Created/never-started source with an anonymous volume:
+                    // no labeled volume is available, but the container's
+                    // /work volume can still carry the artifacts.
+                    if let Some(volume) = &container.handle.volume_name {
+                        repo.mark_running_recovered(run_id, volume).await?;
                     }
                 }
             }
@@ -740,55 +766,97 @@ pub async fn cancel_run(
         });
 
     let mut exported = None;
-    let mut container_archive_missing = handle.is_none();
-    let mut permanent_container = false;
+    let mut container_transient: Option<DockerError> = None;
     if let Some(handle) = &handle {
         let dest = export_recovery_path(export_root, &run.id, "cancel");
         match docker.download_export(handle, &dest).await {
             Ok(path) => exported = Some(path),
-            Err(DockerError::ArchiveNotFound(_)) => container_archive_missing = true,
+            Err(DockerError::ArchiveNotFound(_)) => {}
             Err(error) if permanent_artifact_error(&error) => {
                 tracing::warn!(
                     run_id = %run_id,
                     error = %error,
                     "quarantining invalid container export after cancel"
                 );
-                permanent_container = true;
-                container_archive_missing = true;
             }
             Err(error) => {
-                // Keep the container/volume: the artifacts are still the only
-                // copy. The DB is already cancelled; reconciliation retries.
-                return Err(error.into());
+                tracing::warn!(
+                    run_id = %run_id,
+                    error = %error,
+                    "transient container export failure after cancel"
+                );
+                container_transient = Some(error);
             }
         }
     }
 
-    if exported.is_none() && (container_archive_missing || permanent_container) {
+    let mut volume_transient: Option<DockerError> = None;
+    let mut volume_permanent = false;
+    let mut volume_empty = false;
+    let mut volume_present = false;
+    if exported.is_none() {
         if let Some(volume) = &volume {
             if docker.volume_exists(&volume.name).await? {
+                volume_present = true;
                 let dest = export_recovery_path(export_root, &run.id, "cancel-volume");
                 match docker.download_export_from_volume(volume, &dest).await {
                     Ok(path) => exported = Some(path),
                     // An existing volume with no export is empty, not a
                     // transient failure: remove it and keep the cancel result
                     // consistent.
-                    Err(DockerError::ArchiveNotFound(_)) => {}
+                    Err(DockerError::ArchiveNotFound(_)) => {
+                        volume_empty = true;
+                    }
                     Err(error) if permanent_artifact_error(&error) => {
                         tracing::warn!(
                             run_id = %run_id,
                             error = %error,
                             "quarantining invalid volume export after cancel"
                         );
+                        volume_permanent = true;
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) => {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            error = %error,
+                            "transient volume export failure after cancel"
+                        );
+                        volume_transient = Some(error);
+                    }
                 }
             }
         }
     }
 
+    // A container whose volume is permanently invalid or empty must be
+    // quarantined with it; Docker cannot remove an in-use volume.
+    let keep_container =
+        exported.is_none() && container_transient.is_some() && !volume_permanent && !volume_empty;
+    let keep_volume = exported.is_none() && volume_transient.is_some();
+
+    // Quarantine permanent sources independently; retain transient ones.
     if let Some(handle) = &handle {
-        if let Err(error) = docker.remove(handle).await {
+        if keep_container {
+            if volume_present && !keep_volume {
+                if let Some(volume) = &volume {
+                    if let Err(error) = docker.remove_volume(&volume.name).await {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            error = %error,
+                            "could not remove permanent volume after cancel"
+                        );
+                    }
+                }
+            }
+        } else if keep_volume {
+            if let Err(error) = docker.remove_container_only(handle).await {
+                tracing::warn!(
+                    run_id = %run_id,
+                    error = %error,
+                    "could not quarantine permanent container after cancel"
+                );
+            }
+        } else if let Err(error) = docker.remove(handle).await {
             tracing::warn!(
                 run_id = %run_id,
                 error = %error,
@@ -796,13 +864,26 @@ pub async fn cancel_run(
             );
         }
     }
-    if let Some(volume) = &volume {
-        // At this point every surviving volume is either downloaded,
-        // provably empty, or permanently invalid. Transient failures returned
-        // above and keep the volume.
-        docker.remove_volume(&volume.name).await?;
+    if volume_present && !keep_volume {
+        if let Some(volume) = &volume {
+            if let Err(error) = docker.remove_volume(&volume.name).await {
+                tracing::warn!(
+                    run_id = %run_id,
+                    error = %error,
+                    "volume cleanup failed after cancel; reconciliation will remove it"
+                );
+            }
+        }
     }
 
+    if exported.is_none() {
+        if let Some(error) = container_transient {
+            return Err(error.into());
+        }
+        if let Some(error) = volume_transient {
+            return Err(error.into());
+        }
+    }
     Ok(CancelReport { run, exported })
 }
 
@@ -891,7 +972,12 @@ async fn download_container_artifacts(
     let run_id = run.map(|run| run.id.as_str()).unwrap_or(&handle.run_id);
     let dest = export_recovery_path(export_root, run_id, "container");
     match docker.download_export(handle, &dest).await {
-        Ok(path) => Ok(Some(path)),
+        Ok(path) if directory_has_regular_file(&path) => Ok(Some(path)),
+        Ok(path) => {
+            // An empty created-container archive is not a recovered source.
+            let _ = std::fs::remove_dir_all(&path);
+            Ok(None)
+        }
         Err(DockerError::ArchiveNotFound(_)) => Ok(None),
         Err(error) => Err(error),
     }
@@ -906,10 +992,38 @@ async fn download_volume_artifacts(
     let run_id = run.map(|run| run.id.as_str()).unwrap_or(&volume.run_id);
     let dest = export_recovery_path(export_root, run_id, "volume");
     match docker.download_export_from_volume(volume, &dest).await {
-        Ok(path) => Ok(Some(path)),
+        Ok(path) if directory_has_regular_file(&path) => Ok(Some(path)),
+        Ok(path) => {
+            let _ = std::fs::remove_dir_all(&path);
+            Ok(None)
+        }
         Err(DockerError::ArchiveNotFound(_)) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn directory_has_regular_file(root: &Path) -> bool {
+    fn walk(path: &Path, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_file() {
+                return true;
+            }
+            if file_type.is_dir() && walk(&entry.path(), depth + 1) {
+                return true;
+            }
+        }
+        false
+    }
+    walk(root, 0)
 }
 
 fn export_recovery_path(export_root: &Path, run_id: &str, source: &str) -> PathBuf {
