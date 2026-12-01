@@ -2,13 +2,18 @@
 //!
 //! Batch 1 ships the CLI surface, domain/contract types, task prompts and the
 //! three object-store clients. Batch 2 adds the Phase 0 worker (mock provider),
-//! source/manifest export packaging and secret/preview validation. Later
-//! batches add the database/queue, Docker lifecycle, LLM proxy and HTTP API.
+//! source/manifest export packaging and secret/preview validation. Batch 3 adds
+//! the Postgres repository, the Docker container lifecycle and the thin queue
+//! orchestration. Later batches add the LLM proxy, HTTP API and export
+//! reconciliation.
 
 pub mod cli;
 pub mod config;
+pub mod db;
+pub mod docker;
 pub mod export;
 pub mod metrics;
+pub mod queue;
 pub mod s3;
 pub mod secrets;
 pub mod tasks;

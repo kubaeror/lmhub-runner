@@ -34,6 +34,14 @@ skip = [
     # sha2/hmac 0.11 use digest 0.11; both majors are upstream-pinned.
     { name = "digest", version = "0.10" },
     { name = "crypto-common", version = "0.1" },
+    # sqlx pins base64 0.22 while bollard/hyper-util use 0.23.
+    { name = "base64", version = "0.22" },
+    # ring (via rustls) pins getrandom 0.2; sqlx/rand use 0.4.
+    { name = "getrandom", version = "0.2" },
+    # sqlx's hashlink pins hashbrown 0.16; indexmap (hyper/h2) uses 0.17.
+    { name = "hashbrown", version = "0.16" },
+    # ring (via rustls) still pins windows-sys 0.52; newer crates use 0.61.
+    { name = "windows-sys", version = "0.52" },
 ]
 
 [sources]

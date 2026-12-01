@@ -70,6 +70,32 @@ aws-sdk-s3 = { version = "1", default-features = false, features = [
     "http-1x",
     "rt-tokio",
 ] }
+# Postgres access is runtime-only (`sqlx::query` / `query_as`), never the
+# compile-time query macros, so a workspace build never needs a live database.
+# `macros` is enabled solely for `sqlx::migrate!`, which embeds the checked-in
+# migration at compile time.
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "uuid",
+    "time",
+    "json",
+    "rust_decimal",
+    "migrate",
+    "macros",
+] }
+# Docker control for the worker container lifecycle.
+bollard = "0.22"
+# RFC3339 UTC millisecond timestamps and run-id timestamps. `sqlx` maps the
+# Postgres `timestamptz` values to the same type.
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+# Exact decimal money in Postgres `numeric`; never round through `f64` in SQL.
+rust_decimal = "1"
+base64 = "0.23"
+bytes = "1"
+# 32 random bytes for run tokens. Matches sqlx-postgres's rand dependency.
+getrandom = "0.4"
 
 [package]
 name = "lmhub-runner"

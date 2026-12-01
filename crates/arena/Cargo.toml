@@ -27,6 +27,15 @@ aws-sdk-s3 = { workspace = true }
 # Validates the worker-supplied pipeline finish timestamp at the mapping
 # boundary so a malformed result is never published.
 jiff = { workspace = true }
+sqlx = { workspace = true }
+bollard = { workspace = true }
+time = { workspace = true }
+rust_decimal = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+getrandom = { workspace = true }
+futures = { workspace = true }
+uuid = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # `geteuid` decides whether the worker may drop agent commands to the
