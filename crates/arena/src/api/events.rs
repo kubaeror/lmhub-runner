@@ -143,38 +143,67 @@ impl EventHub {
 /// Build the SSE response for one arena.
 ///
 /// The first frame is `retry: 3000`; idle connections get an Axum keep-alive
-/// comment every `heartbeat`. Events for other arenas are filtered out.
-pub fn arena_event_stream(hub: &EventHub, arena_id: String, heartbeat: Duration) -> Response {
+/// comment every `heartbeat`. Events for other arenas — and malformed events
+/// without an arena id — are dropped rather than broadcast to every stream.
+pub fn arena_event_stream(
+    hub: &EventHub,
+    arena_id: String,
+    heartbeat: Duration,
+    request_id: String,
+) -> Response {
     let receiver = hub.subscribe();
     let intro = futures::stream::once(async {
         Ok::<Event, Infallible>(Event::default().retry(Duration::from_millis(SSE_RETRY_MS)))
     });
     let stream = intro.chain(futures::stream::unfold(
-        (receiver, arena_id),
-        |(mut receiver, arena_id)| async move {
+        (receiver, arena_id, request_id),
+        |(mut receiver, arena_id, request_id)| async move {
             loop {
                 match receiver.recv().await {
                     Ok(event) => {
-                        if event.arena_id().is_some_and(|id| id != arena_id) {
-                            continue;
+                        match event.arena_id() {
+                            Some(id) if id != arena_id => continue,
+                            None => {
+                                tracing::warn!(
+                                    request_id = %request_id,
+                                    event = event.name(),
+                                    "dropping SSE event without an arena id"
+                                );
+                                continue;
+                            }
+                            Some(_) => {}
                         }
                         let payload = match serde_json::to_string(&event) {
                             Ok(payload) => payload,
                             Err(error) => {
-                                tracing::error!(%error, "arena SSE event is not serializable");
+                                tracing::error!(
+                                    request_id = %request_id,
+                                    %error,
+                                    "arena SSE event is not serializable"
+                                );
                                 continue;
                             }
                         };
                         let frame = Event::default().event(event.name()).data(payload);
-                        return Some((Ok::<Event, Infallible>(frame), (receiver, arena_id)));
+                        return Some((
+                            Ok::<Event, Infallible>(frame),
+                            (receiver, arena_id, request_id),
+                        ));
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         // A slow client missed events. A comment keeps the
                         // connection alive; the client polls for a full state
                         // snapshot instead of receiving stale deltas.
-                        tracing::warn!(skipped, "arena SSE client lagged behind the event hub");
+                        tracing::warn!(
+                            request_id = %request_id,
+                            skipped,
+                            "arena SSE client lagged behind the event hub"
+                        );
                         let frame = Event::default().comment("lagged");
-                        return Some((Ok::<Event, Infallible>(frame), (receiver, arena_id)));
+                        return Some((
+                            Ok::<Event, Infallible>(frame),
+                            (receiver, arena_id, request_id),
+                        ));
                     }
                     Err(broadcast::error::RecvError::Closed) => return None,
                 }

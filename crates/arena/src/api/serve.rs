@@ -250,7 +250,7 @@ fn prepare(config: &ArenaConfig) -> Result<Prepared, ServeError> {
     let token = config
         .arena_token
         .clone()
-        .filter(|token| !token.is_empty())
+        .filter(|token| !token.expose().trim().is_empty())
         .ok_or_else(|| ServeError::Config("ARENA_TOKEN is required".into()))?;
     let database_url = config
         .database_url
@@ -439,6 +439,11 @@ mod tests {
         let mut config = complete();
         config.arena_token = None;
         let text = prepare(&config).unwrap_err().to_string();
+        assert!(text.contains("ARENA_TOKEN"));
+
+        let mut whitespace = complete();
+        whitespace.arena_token = Some(crate::config::SecretString::new("   \t "));
+        let text = prepare(&whitespace).unwrap_err().to_string();
         assert!(text.contains("ARENA_TOKEN"));
     }
 

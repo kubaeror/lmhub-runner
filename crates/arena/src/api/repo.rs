@@ -163,6 +163,9 @@ impl ApiRepository for MemoryRepository {
     ) -> Result<CreateArenaOutcome, DbError> {
         validate_new_arena(&new)?;
         let request_hash = hash_new_arena(&new)?;
+        // Mirror the SQL repository: the stored config carries the effective
+        // `maxCostUsd` value, not only the caller's original object.
+        let effective_config = new.effective_config()?;
         let mut state = self.lock();
 
         if let Some(key) = idempotency_key {
@@ -244,7 +247,7 @@ impl ApiRepository for MemoryRepository {
             task_prompt: new.task_prompt.clone(),
             prompt_sha256: new.prompt_sha256.clone(),
             catalog_version: new.catalog_version.clone(),
-            config: new.config.clone(),
+            config: effective_config,
             status: ArenaStatus::Queued,
             created_at,
             started_at: None,

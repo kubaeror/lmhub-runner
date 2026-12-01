@@ -53,6 +53,10 @@ impl TestEnv {
     }
 
     fn with_stores(stores: ArenaStores, bind_socket: bool) -> Self {
+        Self::with_config(ArenaConfig::default(), stores, bind_socket)
+    }
+
+    fn with_config(mut config: ArenaConfig, stores: ArenaStores, bind_socket: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let socket_path = tmp.path().join("llm.sock");
         #[cfg(unix)]
@@ -63,10 +67,7 @@ impl TestEnv {
             let _ = bind_socket;
             None
         };
-        let config = ArenaConfig {
-            llm_socket: socket_path,
-            ..ArenaConfig::default()
-        };
+        config.llm_socket = socket_path;
         let repo = Arc::new(MemoryRepository::new());
         let catalog: Arc<dyn lmhub_arena::api::catalog::CatalogProvider> = Arc::new(test_catalog());
         let mut state = ApiState::from_parts(
@@ -360,6 +361,18 @@ async fn create_arena_enqueues_runs_with_resolved_reasoning_and_output_cap() {
     assert_eq!(arena.status, ArenaStatus::Queued);
     assert_eq!(arena.task_version, 1);
     assert_eq!(arena.catalog_version.as_deref(), Some("test-catalog"));
+    let task = lmhub_arena::tasks::load_task(&tasks_dir(), "website").unwrap();
+    assert_eq!(arena.task_prompt, task.prompt);
+    assert_eq!(arena.prompt_sha256, task.prompt_sha256);
+    assert_eq!(arena.config["maxCostUsd"].as_f64(), Some(5.0));
+    assert_eq!(
+        arena.config["models"][0]["reasoning"], "high",
+        "the persisted config carries the effective clamped level"
+    );
+    assert_eq!(
+        arena.config["models"][0]["maxOutputTokens"].as_u64(),
+        Some(4_096)
+    );
 
     let runs = env.repo.runs_for_arena(arena_id).await.unwrap();
     assert_eq!(runs.len(), 4);
@@ -585,6 +598,72 @@ async fn list_pagination_uses_an_opaque_cursor() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(json(&bytes)["error"]["code"], "invalid_request");
+}
+
+#[tokio::test]
+async fn pagination_does_not_emit_next_on_an_exactly_full_last_page() {
+    let env = TestEnv::new();
+    for (id, created) in [
+        (
+            "00000000-0000-4000-8000-000000000011",
+            "2026-12-01T12:00:00.000Z",
+        ),
+        (
+            "00000000-0000-4000-8000-000000000012",
+            "2026-12-02T12:00:00.000Z",
+        ),
+    ] {
+        let mut arena = sample_arena(id, ArenaStatus::Queued);
+        arena.created_at = created.into();
+        env.repo.seed(arena, vec![]);
+    }
+    let (status, _, bytes) = call(
+        &env,
+        request(Method::GET, "/api/arenas?limit=2", Some(TOKEN), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json(&bytes);
+    assert_eq!(body["arenas"].as_array().unwrap().len(), 2);
+    assert!(body["next"].is_null());
+}
+
+#[tokio::test]
+async fn mixed_known_and_unknown_finished_costs_do_not_produce_a_total() {
+    let env = TestEnv::new();
+    let mut known = sample_run(RUN_ID, ARENA_ID, RunStatus::Finished);
+    known.agent_status = Some(AgentStatus::Completed);
+    known.build_status = Some(BuildStatus::Success);
+    known.cost_usd = Some(0.42);
+    let mut unknown = sample_run(
+        "6f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+        ARENA_ID,
+        RunStatus::Finished,
+    );
+    unknown.agent_status = Some(AgentStatus::Completed);
+    unknown.build_status = Some(BuildStatus::Success);
+    unknown.cost_usd = None;
+    env.repo.seed(
+        sample_arena(ARENA_ID, ArenaStatus::Finished),
+        vec![known, unknown],
+    );
+    let (status, _, bytes) = call(
+        &env,
+        request(
+            Method::GET,
+            &format!("/api/arenas/{ARENA_ID}"),
+            Some(TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail = json(&bytes);
+    assert_eq!(detail["totals"]["finished"], 2);
+    assert!(
+        detail["totals"]["costUsd"].is_null(),
+        "a partial sum must not be labelled as the arena total: {detail}"
+    );
 }
 
 #[tokio::test]
@@ -922,6 +1001,46 @@ async fn sse_sends_retry_events_and_heartbeats() {
     );
     assert!(!collected.contains("00000000-0000-4000-8000-000000000000"));
 
+    // Events without an arena id cannot be routed safely; they must be
+    // dropped instead of being broadcast to every arena stream.
+    env.hub.publish(ApiEvent::RunLog {
+        run_id: "orphan-run".into(),
+        line: "must not be delivered".into(),
+        arena_id: None,
+    });
+    env.hub.publish(ApiEvent::RunFinished {
+        run_id: "orphan-run".into(),
+        status: RunStatus::Finished,
+        arena_id: None,
+    });
+    env.hub.publish(ApiEvent::RunFinished {
+        run_id: "own-run".into(),
+        status: RunStatus::Finished,
+        arena_id: Some(arena_id.clone()),
+    });
+    let mut after_orphans = String::new();
+    for _ in 0..20 {
+        let frame = match tokio::time::timeout(Duration::from_secs(1), body.frame()).await {
+            Ok(Some(Ok(frame))) => frame,
+            _ => break,
+        };
+        if let Ok(data) = frame.into_data() {
+            after_orphans.push_str(&String::from_utf8_lossy(&data));
+        }
+        if after_orphans.contains("event: run.finished") {
+            break;
+        }
+    }
+    assert!(
+        after_orphans.contains("event: run.finished"),
+        "{after_orphans}"
+    );
+    assert!(
+        !after_orphans.contains("event: run.log"),
+        "an event without an arena id leaked into the stream: {after_orphans}"
+    );
+    assert!(!after_orphans.contains("must not be delivered"));
+
     // A reconnect is a fresh subscription: it receives the retry directive and
     // later events without relying on state from the first connection.
     drop(body);
@@ -1003,6 +1122,7 @@ async fn source_download_and_file_viewer_reject_traversal() {
         headers.get(header::CONTENT_TYPE).unwrap(),
         "application/gzip"
     );
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
     assert_eq!(bytes.as_ref(), archive.as_slice());
 
     let (status, _, bytes) = call(
@@ -1109,6 +1229,70 @@ async fn source_download_and_file_viewer_reject_traversal() {
 }
 
 #[tokio::test]
+async fn source_and_file_enforce_the_configured_and_file_caps() {
+    let config = ArenaConfig {
+        source_max_bytes: 64,
+        ..ArenaConfig::default()
+    };
+    let env = TestEnv::with_config(config, ArenaStores::in_memory(), false);
+    let run = sample_run(RUN_ID, ARENA_ID, RunStatus::Finished);
+    env.repo
+        .seed(sample_arena(ARENA_ID, ArenaStatus::Finished), vec![run]);
+    let source_data = vec![b'x'; 200];
+    let oversized_source = tar_gz(&[("package.json", &source_data)]);
+    assert!(oversized_source.len() as u64 > 64);
+    env.state
+        .stores
+        .private
+        .put(
+            &format!("arena/{EXPORT_ID}/openai/gpt-5.5/source.tar.gz"),
+            oversized_source,
+            Some("application/gzip"),
+        )
+        .await
+        .unwrap();
+    for uri in [
+        format!("/api/runs/{RUN_ID}/source"),
+        format!("/api/runs/{RUN_ID}/file?path=package.json"),
+    ] {
+        let (status, _, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}");
+        assert_eq!(json(&bytes)["error"]["code"], "validation");
+    }
+
+    // The archive may be within SOURCE_MAX_BYTES while one text file exceeds
+    // the viewer's per-file cap; that must also be a 422, not a partial read.
+    let env = TestEnv::new();
+    let run = sample_run(RUN_ID, ARENA_ID, RunStatus::Finished);
+    env.repo
+        .seed(sample_arena(ARENA_ID, ArenaStatus::Finished), vec![run]);
+    let big = vec![b'a'; 2 * 1024 * 1024 + 1];
+    let archive = tar_gz(&[("big.txt", &big)]);
+    env.state
+        .stores
+        .private
+        .put(
+            &format!("arena/{EXPORT_ID}/openai/gpt-5.5/source.tar.gz"),
+            archive,
+            Some("application/gzip"),
+        )
+        .await
+        .unwrap();
+    let (status, _, bytes) = call(
+        &env,
+        request(
+            Method::GET,
+            &format!("/api/runs/{RUN_ID}/file?path=big.txt"),
+            Some(TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(json(&bytes)["error"]["code"], "validation");
+}
+
+#[tokio::test]
 async fn catalog_tasks_and_fallbacks_are_reachable_only_with_auth() {
     let env = TestEnv::new();
     for (method, uri) in [
@@ -1173,6 +1357,16 @@ async fn catalog_tasks_and_fallbacks_are_reachable_only_with_auth() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, headers, bytes) = call(
+        &env,
+        request(Method::GET, "/api/arenas/%FF", Some(TOKEN), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let request_id = headers.get("x-request-id").unwrap().to_str().unwrap();
+    assert_eq!(json(&bytes)["error"]["code"], "invalid_request");
+    assert_eq!(json(&bytes)["error"]["requestId"], request_id);
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ use super::catalog::ResolvedModel;
 use super::events::{ApiEvent, SseTotals};
 use super::{
     finish, json, map_db_error, map_publish_error, map_store_error, now_ts, query_param, read_json,
-    read_optional_json, ApiError, ApiState, RequestId,
+    read_optional_json, ApiError, ApiId, ApiState, RequestId,
 };
 use crate::db::{ArenaCursor, NewArena, NewRun, MAX_LIST_LIMIT, MAX_MODELS, MAX_REPETITIONS};
 use crate::s3::{run_object_key, validate_key};
@@ -18,7 +18,7 @@ use crate::types::{
     clamp_reasoning, scenario_from_run_id, AgentStatus, Arena, ArenaStatus, BuildStatus, ResultV2,
     Run, RunStatus, ToolStat,
 };
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
@@ -339,22 +339,27 @@ async fn list_arenas_inner(
     let cursor = query_param(&uri, "cursor")?
         .map(|raw| decode_cursor(&raw))
         .transpose()?;
-    // Fetch one extra row so `next` is only emitted when another page exists.
-    let fetch = limit.saturating_add(1).min(MAX_LIST_LIMIT);
-    let mut arenas = state
+    let arenas = state
         .repo
-        .list_arenas(fetch, cursor)
+        .list_arenas(limit, cursor)
         .await
         .map_err(map_db_error)?;
-    let has_more =
-        arenas.len() as i64 > limit || (limit == MAX_LIST_LIMIT && arenas.len() as i64 == limit);
-    if has_more {
-        arenas.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-    }
-    let next = if has_more {
-        arenas.last().map(encode_cursor)
-    } else {
-        None
+    // Probe one row past the page instead of guessing from a full page. This
+    // keeps `next` null on an exactly-full last page without a repository
+    // lookahead API.
+    let next = match arenas.last() {
+        Some(last) if arenas.len() as i64 == limit => {
+            let encoded = encode_cursor(last);
+            let probe = decode_cursor(&encoded)?;
+            let more = !state
+                .repo
+                .list_arenas(1, Some(probe))
+                .await
+                .map_err(map_db_error)?
+                .is_empty();
+            more.then_some(encoded)
+        }
+        _ => None,
     };
     let mut summaries = Vec::with_capacity(arenas.len());
     for arena in &arenas {
@@ -402,7 +407,7 @@ async fn create_arena_inner(
         .repo
         .create_arena(prepared.new_arena, idempotency_key.as_deref())
         .await
-        .map_err(map_db_error)?;
+        .map_err(super::map_create_db_error)?;
     let runs = outcome.runs().to_vec();
     let run_ids: Vec<String> = runs.iter().map(|run| run.id.clone()).collect();
     let finished = runs
@@ -422,13 +427,21 @@ async fn create_arena_inner(
             finished,
         },
     });
-    tracing::info!(
-        request_id = %rid.0,
-        arena_id = %outcome.arena().id,
-        runs = runs.len(),
-        replayed = outcome.was_replayed(),
-        "arena created"
-    );
+    if outcome.was_replayed() {
+        tracing::info!(
+            request_id = %rid.0,
+            arena_id = %outcome.arena().id,
+            runs = runs.len(),
+            "arena create replayed"
+        );
+    } else {
+        tracing::info!(
+            request_id = %rid.0,
+            arena_id = %outcome.arena().id,
+            runs = runs.len(),
+            "arena created"
+        );
+    }
     Ok(json(
         status,
         CreateArenaResponse {
@@ -588,7 +601,7 @@ fn max_output_tokens(resolved: &ResolvedModel) -> u32 {
 pub async fn get_arena(
     State(state): State<ApiState>,
     Extension(rid): Extension<RequestId>,
-    Path(id): Path<String>,
+    ApiId(id): ApiId,
 ) -> Response {
     finish(&rid, get_arena_inner(&state, &id).await)
 }
@@ -623,7 +636,7 @@ async fn get_arena_inner(state: &ApiState, id: &str) -> Result<Response, ApiErro
 pub async fn cancel_arena(
     State(state): State<ApiState>,
     Extension(rid): Extension<RequestId>,
-    Path(id): Path<String>,
+    ApiId(id): ApiId,
 ) -> Response {
     finish(&rid, cancel_arena_inner(&state, &id, &rid).await)
 }
@@ -674,7 +687,7 @@ async fn cancel_arena_inner(
 pub async fn retry_arena(
     State(state): State<ApiState>,
     Extension(rid): Extension<RequestId>,
-    Path(id): Path<String>,
+    ApiId(id): ApiId,
 ) -> Response {
     finish(&rid, retry_arena_inner(&state, &id, &rid).await)
 }
@@ -758,7 +771,7 @@ async fn retry_arena_inner(
 pub async fn arena_events(
     State(state): State<ApiState>,
     Extension(rid): Extension<RequestId>,
-    Path(id): Path<String>,
+    ApiId(id): ApiId,
 ) -> Response {
     match parse_uuid(&id, "arena id") {
         Ok(arena_id) => match state.repo.get_arena(arena_id).await {
@@ -766,6 +779,7 @@ pub async fn arena_events(
                 &state.events,
                 arena_id.to_string(),
                 state.sse_heartbeat,
+                rid.0.clone(),
             ),
             Err(error) => map_db_error(error).response(&rid),
         },
@@ -777,7 +791,7 @@ pub async fn arena_events(
 pub async fn get_run(
     State(state): State<ApiState>,
     Extension(rid): Extension<RequestId>,
-    Path(id): Path<String>,
+    ApiId(id): ApiId,
 ) -> Response {
     finish(&rid, get_run_inner(&state, &id, &rid).await)
 }
@@ -835,10 +849,14 @@ async fn get_run_inner(state: &ApiState, id: &str, rid: &RequestId) -> Result<Re
 }
 
 /// `GET /api/runs/{id}/source`
+///
+/// The object-store abstraction returns a complete object, so this handler is
+/// buffered and bounded by `SOURCE_MAX_BYTES` (default 100 MiB). A future
+/// streaming store API can replace it without changing the HTTP contract.
 pub async fn run_source(
     State(state): State<ApiState>,
     Extension(rid): Extension<RequestId>,
-    Path(id): Path<String>,
+    ApiId(id): ApiId,
 ) -> Response {
     finish(&rid, run_source_inner(&state, &id).await)
 }
@@ -867,14 +885,21 @@ async fn run_source_inner(state: &ApiState, id: &str) -> Result<Response, ApiErr
     response
         .headers_mut()
         .insert(header::CONTENT_LENGTH, length);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
 }
 
 /// `GET /api/runs/{id}/file?path=...`
+///
+/// The source archive is fetched whole (bounded by `SOURCE_MAX_BYTES`) and the
+/// gzip/tar scan runs on a blocking pool so a large archive cannot stall the
+/// async runtime. The requested file is capped separately at 2 MiB.
 pub async fn run_file(
     State(state): State<ApiState>,
     Extension(rid): Extension<RequestId>,
-    Path(id): Path<String>,
+    ApiId(id): ApiId,
     request: axum::extract::Request,
 ) -> Response {
     finish(&rid, run_file_inner(&state, &id, request).await)
@@ -891,19 +916,26 @@ async fn run_file_inner(
     let run_id = parse_uuid(id, "run id")?;
     let run = state.repo.get_run(run_id).await.map_err(map_db_error)?;
     let bytes = source_bytes(state, &run).await?;
-    let content = read_source_entry(&bytes, &wanted)?
+    let wanted_for_scan = wanted.clone();
+    let content = tokio::task::spawn_blocking(move || read_source_entry(&bytes, &wanted_for_scan))
+        .await
+        .map_err(|error| ApiError::internal(format!("source scan task failed: {error}")))??
         .ok_or_else(|| ApiError::not_found(format!("{wanted:?} not found in source archive")))?;
     let size_bytes = content.len() as u64;
     let content = String::from_utf8(content)
         .map_err(|_| ApiError::validation("requested source file is not valid UTF-8 text"))?;
-    Ok(json(
+    let mut response = json(
         StatusCode::OK,
         SourceFileResponse {
             path: wanted,
             size_bytes,
             content,
         },
-    ))
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 /// `POST /api/reindex` (admin extension used by `arena reindex`)
@@ -1063,12 +1095,23 @@ fn totals(runs: &[Run]) -> Totals {
         .iter()
         .filter(|run| run.status == RunStatus::Failed)
         .count() as u64;
-    let mut cost_usd: Option<f64> = None;
+    // A partial sum must never be labelled as the arena total. If any
+    // finished run has an unknown cost (null), the total is unknown too; a
+    // known zero-cost run still counts as a real zero, not an unknown.
+    let mut cost_usd = 0.0;
+    let mut any_known_cost = false;
+    let mut incomplete = false;
     for run in runs {
-        if let Some(cost) = run.cost_usd {
-            cost_usd = Some(cost_usd.unwrap_or(0.0) + cost);
+        match run.cost_usd {
+            Some(cost) => {
+                any_known_cost = true;
+                cost_usd += cost;
+            }
+            None if run.status == RunStatus::Finished => incomplete = true,
+            None => {}
         }
     }
+    let cost_usd = (any_known_cost && !incomplete).then_some(cost_usd);
     Totals {
         runs: runs.len() as u64,
         finished,
@@ -1195,13 +1238,23 @@ fn safe_segments(label: &str, value: &str) -> Result<(), ApiError> {
 async fn source_bytes(state: &ApiState, run: &Run) -> Result<Vec<u8>, ApiError> {
     let dir = artifact_dir(run)?;
     let key = run_object_key(&run.export_run_id, &dir, "source.tar.gz");
-    state
+    let bytes = state
         .stores
         .private
         .get(&key)
         .await
         .map_err(map_store_error)?
-        .ok_or_else(|| ApiError::not_found("source archive not found for this run"))
+        .ok_or_else(|| ApiError::not_found("source archive not found for this run"))?;
+    // The store trait returns a whole object, so this endpoint is bounded by
+    // the exporter's SOURCE_MAX_BYTES cap (default 100 MiB). A future streaming
+    // store API can replace this buffering without changing the contract.
+    let cap = state.config.source_max_bytes;
+    if bytes.len() as u64 > cap {
+        return Err(ApiError::validation(format!(
+            "source archive exceeds the configured SOURCE_MAX_BYTES cap of {cap} bytes"
+        )));
+    }
+    Ok(bytes)
 }
 
 /// Validate a viewer-provided relative file path. The same rule is applied to
@@ -1370,9 +1423,20 @@ mod tests {
             preview_available: false,
             retry_of: None,
         };
-        assert_eq!(totals(&[run.clone()]).cost_usd, None);
+        assert_eq!(totals(std::slice::from_ref(&run)).cost_usd, None);
         run.cost_usd = Some(0.5);
-        assert_eq!(totals(&[run]).cost_usd, Some(0.5));
+        assert_eq!(totals(std::slice::from_ref(&run)).cost_usd, Some(0.5));
+
+        // A known price for one finished run cannot be presented as the arena
+        // total while another finished run's price is unknown.
+        let mut unknown = run.clone();
+        unknown.id = Uuid::new_v4().to_string();
+        unknown.cost_usd = None;
+        assert_eq!(totals(&[run.clone(), unknown]).cost_usd, None);
+
+        // A known zero is still a complete total, unlike an unknown null.
+        run.cost_usd = Some(0.0);
+        assert_eq!(totals(&[run]).cost_usd, Some(0.0));
     }
 
     #[test]

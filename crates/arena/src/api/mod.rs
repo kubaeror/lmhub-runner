@@ -29,6 +29,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use catalog::CatalogProvider;
 use events::EventHub;
+use futures::FutureExt as _;
 use repo::ApiRepository;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -137,6 +138,38 @@ pub fn router(state: ApiState) -> Router {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestId(pub String);
 
+/// Path id extractor that turns axum's rejection into the API envelope.
+///
+/// `Path<String>` still performs the routing/percent-decoding work; only the
+/// rejection shape is replaced, so an invalid path cannot produce a plain-text
+/// 400 that bypasses `requestId`.
+#[derive(Debug, Clone)]
+pub struct ApiId(pub String);
+
+impl<S> axum::extract::FromRequestParts<S> for ApiId
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let request_id = parts
+            .extensions
+            .get::<RequestId>()
+            .cloned()
+            .unwrap_or_else(|| RequestId("unknown".into()));
+        match axum::extract::Path::<String>::from_request_parts(parts, state).await {
+            Ok(axum::extract::Path(id)) => Ok(Self(id)),
+            Err(_) => {
+                Err(ApiError::invalid_request("invalid path parameter").response(&request_id))
+            }
+        }
+    }
+}
+
 impl RequestId {
     fn from_headers(headers: &HeaderMap) -> Self {
         let candidate = headers
@@ -180,7 +213,25 @@ async fn api_middleware(
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let started = Instant::now();
-    let response = next.run(request).await;
+    let response = match std::panic::AssertUnwindSafe(next.run(request))
+        .catch_unwind()
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            // Do not log the panic payload: it can contain request/model text.
+            tracing::error!(
+                request_id = %request_id.0,
+                method = %method,
+                path = %path,
+                "arena api handler panicked"
+            );
+            return add_common_headers(
+                ApiError::internal("handler panicked").response(&request_id),
+                &request_id,
+            );
+        }
+    };
     let elapsed_ms = started.elapsed().as_millis();
     tracing::info!(
         request_id = %request_id.0,
@@ -360,9 +411,7 @@ pub fn map_db_error(error: DbError) -> ApiError {
     match error {
         DbError::ArenaNotFound(id) => ApiError::not_found(format!("arena {id} not found")),
         DbError::RunNotFound(id) => ApiError::not_found(format!("run {id} not found")),
-        DbError::Conflict => {
-            ApiError::conflict("idempotency key was already used with a different request body")
-        }
+        DbError::Conflict => ApiError::conflict("request conflicts with the current arena state"),
         DbError::InvalidTransition {
             entity,
             id,
@@ -376,6 +425,17 @@ pub fn map_db_error(error: DbError) -> ApiError {
             ApiError::unauthorized()
         }
         other => ApiError::internal(other.to_string()),
+    }
+}
+
+/// Create requests are the one operation where a repository conflict has a
+/// precise meaning (the idempotency key was reused with a different body).
+pub fn map_create_db_error(error: DbError) -> ApiError {
+    match error {
+        DbError::Conflict => {
+            ApiError::conflict("idempotency key was already used with a different request body")
+        }
+        other => map_db_error(other),
     }
 }
 
@@ -583,6 +643,47 @@ mod tests {
         assert!(query_param(&uri, "missing").unwrap().is_none());
         let bad: Uri = "/api/runs/x/file?path=%zz".parse().unwrap();
         assert!(query_param(&bad, "path").is_err());
+    }
+
+    #[tokio::test]
+    async fn handler_panics_become_internal_error_envelopes() {
+        use crate::publish::NoopIndexLock;
+        use crate::s3::ArenaStores;
+        use tower::ServiceExt as _;
+
+        async fn boom() -> Response {
+            panic!("test panic")
+        }
+
+        let state = ApiState::from_parts(
+            Arc::new(crate::api::repo::MemoryRepository::new()),
+            ArenaStores::in_memory(),
+            Arc::new(ArenaConfig::default()),
+            SecretString::new("token"),
+            Arc::new(crate::api::catalog::StaticCatalog::default()),
+            PathBuf::from("."),
+            Arc::new(NoopIndexLock),
+        );
+        let app = Router::new()
+            .route("/api/panic", get(boom))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                api_middleware,
+            ))
+            .with_state(state);
+        let request = Request::builder()
+            .uri("/api/panic")
+            .header(header::AUTHORIZATION, "Bearer token")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "internal");
+        assert!(body["error"]["requestId"].is_string());
     }
 
     #[tokio::test]

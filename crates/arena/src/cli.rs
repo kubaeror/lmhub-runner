@@ -68,7 +68,11 @@ pub enum ArenaCommand {
         /// Arena id
         id: String,
     },
-    /// Re-upload a run's local artifacts (not supported by the HTTP API yet)
+    /// Re-upload a run's local artifacts (deferred: use `reindex` instead)
+    ///
+    /// The HTTP API has no artifact-upload endpoint, so this command returns a
+    /// clear non-zero error. It exists for CLI-surface compatibility until an
+    /// artifact-retention/upload design lands.
     Export {
         /// Arena id
         id: String,

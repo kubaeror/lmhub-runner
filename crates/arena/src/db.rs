@@ -1640,7 +1640,7 @@ impl NewArena {
         Ok(())
     }
 
-    fn effective_config(&self) -> Result<serde_json::Value, DbError> {
+    pub(crate) fn effective_config(&self) -> Result<serde_json::Value, DbError> {
         let mut config = self.config.clone();
         if let Some(cost) = self.max_cost_usd {
             let number: serde_json::Value = serde_json::from_str(&cost.to_string())?;
