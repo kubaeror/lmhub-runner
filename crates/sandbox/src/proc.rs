@@ -79,6 +79,10 @@ fn resolve_binary(program: &str, allowed: &[String]) -> Result<PathBuf> {
 /// inside bubblewrap (user/pid/ipc/uts namespaces, read-only system dirs,
 /// writable workspace only); otherwise it runs directly with rlimits +
 /// seccomp as the isolation layer.
+///
+/// `run_as_uid`/`run_as_gid` drop privileges in the child before exec
+/// (worker mode): supplementary groups are cleared, then `setgid`, then
+/// `setuid`, before the rlimits/seccomp filter are installed.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_allowlisted(
     argv: &[String],
@@ -90,6 +94,8 @@ pub async fn run_allowlisted(
     timeout: Duration,
     out_id: &str,
     runtime: &crate::runtime::SandboxRuntime,
+    run_as_uid: Option<u32>,
+    run_as_gid: Option<u32>,
 ) -> Result<CommandOutcome> {
     let Some(program) = argv.first() else {
         return Err(CoreError::Sandbox("argv must not be empty".into()));
@@ -212,6 +218,24 @@ pub async fn run_allowlisted(
         let install_seccomp = !runtime.is_bwrap();
         unsafe {
             cmd.pre_exec(move || {
+                // Worker mode: drop privileges before anything else, in the
+                // required order. `setgroups` must precede `setgid`/`setuid`
+                // or the saved root identity would keep the child privileged.
+                if (run_as_uid.is_some() || run_as_gid.is_some())
+                    && libc::setgroups(0, std::ptr::null()) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if let Some(gid) = run_as_gid {
+                    if libc::setgid(gid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if let Some(uid) = run_as_uid {
+                    if libc::setuid(uid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 set_rlimit(libc::RLIMIT_AS as u64, 2 * 1024 * 1024 * 1024);
                 set_rlimit(libc::RLIMIT_CPU as u64, cpu_secs);
                 set_rlimit(libc::RLIMIT_FSIZE as u64, 64 * 1024 * 1024);
@@ -579,6 +603,8 @@ mod tests {
             timeout,
             id,
             runtime,
+            None,
+            None,
         )
         .await
     }
@@ -596,6 +622,8 @@ mod tests {
             Duration::from_secs(5),
             "x1",
             &SandboxRuntime::Legacy,
+            None,
+            None,
         )
         .await;
         assert!(err.is_err());
@@ -619,6 +647,8 @@ mod tests {
             Duration::from_secs(5),
             "x1b",
             &SandboxRuntime::Legacy,
+            None,
+            None,
         )
         .await
         .unwrap_err();
@@ -864,6 +894,8 @@ mod tests {
             Duration::from_secs(30),
             "x7",
             &SandboxRuntime::Legacy,
+            None,
+            None,
         )
         .await
         .unwrap();

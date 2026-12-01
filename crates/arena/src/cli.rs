@@ -1,8 +1,9 @@
 //! `lmhub-runner arena <command>` CLI surface.
 //!
-//! Batch 1 defines the complete clap surface and returns a clear, non-zero
-//! "not implemented yet" error for commands whose services land in later
-//! batches. The default `lmhub-runner` invocation (no arguments) remains the
+//! Batch 1 defines the complete clap surface. `worker` is live since Batch 2
+//! (the Phase 0 container entrypoint); every other command returns a clear,
+//! non-zero "not implemented yet" error until its service lands in a later
+//! batch. The default `lmhub-runner` invocation (no arguments) remains the
 //! interactive TUI and never enters this module.
 
 use clap::{Args, Parser, Subcommand};
@@ -106,16 +107,34 @@ impl ArenaCommand {
 pub enum CliError {
     #[error("arena {command} is not implemented yet; it is wired in a later arena phase")]
     NotImplemented { command: &'static str },
+    #[error("arena worker failed: {0}")]
+    Worker(String),
 }
 
 /// Dispatch a parsed command.
 ///
-/// Every command intentionally fails with a clear non-zero error in batch 1:
-/// returning success without doing the work would silently lie to operators
-/// and automation.
+/// `worker` is live: it is the Phase 0 container entrypoint. Every other
+/// command intentionally fails with a clear non-zero error: returning success
+/// without doing the work would silently lie to operators and automation.
 pub fn run(command: ArenaCommand) -> Result<(), CliError> {
-    let name = command.name();
-    Err(CliError::NotImplemented { command: name })
+    match command {
+        ArenaCommand::Worker { spec } => {
+            // The CLI is synchronous (the no-args TUI path stays untouched);
+            // worker mode gets its own runtime for the async agent pipeline.
+            lmhub_core::redact::init();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| CliError::Worker(format!("cannot start async runtime: {e}")))?;
+            runtime
+                .block_on(crate::worker::run_worker(&spec))
+                .map_err(|e| CliError::Worker(e.to_string()))
+        }
+        other => {
+            let name = other.name();
+            Err(CliError::NotImplemented { command: name })
+        }
+    }
 }
 
 /// The standalone `arena` clap command (help/tests).
@@ -207,9 +226,6 @@ mod tests {
     fn commands_report_not_implemented_clearly() {
         for command in [
             ArenaCommand::Serve,
-            ArenaCommand::Worker {
-                spec: PathBuf::from("/work/spec.json"),
-            },
             ArenaCommand::Create(CreateArgs {
                 task: "website".into(),
                 models: vec!["openai/gpt-5.5".into()],
@@ -231,6 +247,21 @@ mod tests {
             let err = run(command).unwrap_err();
             assert!(err.to_string().contains(&name));
             assert!(err.to_string().contains("not implemented"));
+        }
+    }
+
+    #[test]
+    fn worker_is_wired_and_reports_a_missing_spec() {
+        let err = run(ArenaCommand::Worker {
+            spec: PathBuf::from("/definitely/not/a/worker-spec.json"),
+        })
+        .unwrap_err();
+        match err {
+            CliError::Worker(message) => {
+                assert!(message.contains("worker spec"), "{message}");
+                assert!(!message.contains("not implemented"), "{message}");
+            }
+            other => panic!("expected worker error, got {other:?}"),
         }
     }
 }

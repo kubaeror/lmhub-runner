@@ -57,6 +57,8 @@ dirs = "7"
 ratatui = "0.30"
 crossterm = "0.29"
 clap = { version = "4", features = ["derive"] }
+tar = "0.4"
+flate2 = "1"
 # S3-compatible object storage for the arena (SeaweedFS public bucket and
 # MinIO private/preview buckets). The SDK is only used by `crates/arena`.
 # Default features are off on purpose: the `rustls` feature selects the legacy

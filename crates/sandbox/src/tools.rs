@@ -232,6 +232,11 @@ pub struct SandboxConfig {
     /// `find_files`/`search_files` walk entry cap; hitting it is reported in
     /// the tool summary.
     pub walk_max_entries: usize,
+    /// Drop the child to this UID before exec (worker mode). `None` keeps the
+    /// runner's user. Supplementary groups are cleared first.
+    pub run_as_uid: Option<u32>,
+    /// Drop the child to this GID before exec (worker mode).
+    pub run_as_gid: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -1308,6 +1313,8 @@ impl ToolRuntime {
             Duration::from_secs(timeout_secs),
             &id,
             &self.config.runtime,
+            self.config.run_as_uid,
+            self.config.run_as_gid,
         )
         .await;
 
@@ -1581,6 +1588,8 @@ mod tests {
                 allow_legacy_commands,
                 walk_max_depth: 12,
                 walk_max_entries: 10_000,
+                run_as_uid: None,
+                run_as_gid: None,
             },
         )
         .unwrap();
@@ -1646,6 +1655,8 @@ mod tests {
                 allow_legacy_commands: true,
                 walk_max_depth: 12,
                 walk_max_entries: 10_000,
+                run_as_uid: None,
+                run_as_gid: None,
             },
         )
         .unwrap();
@@ -1888,6 +1899,8 @@ mod tests {
                 allow_legacy_commands: false,
                 walk_max_depth: 1,
                 walk_max_entries: 2,
+                run_as_uid: None,
+                run_as_gid: None,
             },
         )
         .unwrap();
