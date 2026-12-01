@@ -877,6 +877,68 @@ async fn concurrent_cancel_and_finish_do_not_deadlock() {
 }
 
 #[tokio::test]
+async fn retry_reopens_a_finished_arena() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let outcome = repo
+        .create_arena(
+            new_arena(
+                &[
+                    ("openai", "gpt-5.5", "high"),
+                    ("anthropic", "claude-sonnet-4-5", "low"),
+                ],
+                1,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    let arena_id = arena_uuid(outcome.arena());
+
+    let finished = repo.claim_run().await.unwrap().unwrap();
+    repo.mark_running(
+        uuid_of(&finished),
+        RunContainerRef {
+            container_id: "ctr-finished",
+            volume_name: "vol-finished",
+        },
+    )
+    .await
+    .unwrap();
+    repo.mark_finished(uuid_of(&finished), finish(Decimal::new(100, 2)))
+        .await
+        .unwrap();
+    let failed = repo.claim_run().await.unwrap().unwrap();
+    repo.mark_running(
+        uuid_of(&failed),
+        RunContainerRef {
+            container_id: "ctr-failed",
+            volume_name: "vol-failed",
+        },
+    )
+    .await
+    .unwrap();
+    repo.mark_failed(uuid_of(&failed), "container_start", "retry me")
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_arena(arena_id).await.unwrap().status,
+        ArenaStatus::Finished
+    );
+
+    let retry = repo.retry_run(uuid_of(&failed)).await.unwrap();
+    assert_eq!(retry.attempt, 2);
+    assert_eq!(retry.status, RunStatus::Queued);
+    assert_eq!(
+        repo.get_arena(arena_id).await.unwrap().status,
+        ArenaStatus::Running,
+        "retry is allowed for a finished arena and reopens it"
+    );
+}
+
+#[tokio::test]
 async fn concurrent_cancel_and_retry_never_strand_a_queued_attempt() {
     let Some((repo, _guard)) = locked_repo().await else {
         eprintln!("skipping: TEST_DATABASE_URL is not set");
@@ -1714,6 +1776,66 @@ async fn finish_failure_keeps_the_only_artifact_copy() {
 }
 
 #[tokio::test]
+async fn finish_quarantines_a_malformed_archive() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let Some((docker, socket_volume, store_volume)) = test_docker().await else {
+        return;
+    };
+    let _docker_guard = lock_docker().await;
+    repo.create_arena(new_arena(&[("openai", "gpt-5.5", "high")], 1), None)
+        .await
+        .unwrap();
+    let claimed = repo.claim_run().await.unwrap().unwrap();
+    let mut spec = LaunchSpec::new(claimed.id.clone(), claimed.arena_id.clone(), STUB_IMAGE);
+    spec.command = Some(vec![
+        "sh".into(),
+        "-c".into(),
+        "mkdir -p /work/artifacts/export/public; \
+         echo ok > /work/artifacts/export/public/result.json; \
+         ln -s /etc/passwd /work/artifacts/export/public/evil; \
+         sleep 60"
+            .into(),
+    ]);
+    let handle = docker.create_run(spec).await.unwrap();
+    docker.start(&handle).await.unwrap();
+    docker
+        .copy_spec(&handle, br#"{"schemaVersion":1}"#)
+        .await
+        .unwrap();
+    repo.mark_running(
+        uuid_of(&claimed),
+        RunContainerRef {
+            container_id: &handle.container_id,
+            volume_name: handle.volume_name.as_deref().unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    docker.stop(&handle, Duration::from_secs(5)).await.unwrap();
+    wait_for_stopped(&docker, &handle).await;
+
+    let running = repo.get_run(uuid_of(&claimed)).await.unwrap();
+    let export_root = tempfile::tempdir().unwrap();
+    assert!(
+        queue::finish_claimed(&repo, &docker, &running, export_root.path())
+            .await
+            .is_err()
+    );
+    let failed = repo.get_run(uuid_of(&claimed)).await.unwrap();
+    assert_eq!(failed.status, RunStatus::Failed);
+    assert_eq!(failed.error_kind.as_deref(), Some("export_invalid"));
+    assert!(matches!(
+        docker.inspect(&handle).await,
+        Err(lmhub_arena::docker::DockerError::ContainerNotFound(_))
+    ));
+    cleanup_shared_volumes(&docker, &socket_volume, &store_volume).await;
+}
+
+#[tokio::test]
 async fn reconcile_removes_terminal_containers_and_volumes_after_download() {
     let Some((repo, _guard)) = locked_repo().await else {
         eprintln!("skipping: TEST_DATABASE_URL is not set");
@@ -1898,6 +2020,110 @@ async fn cancel_recovers_a_surviving_labeled_volume() {
     assert!(!docker.volume_exists(&volume).await.unwrap());
     assert_eq!(outcome.runs()[0].id, claimed.id);
     wait_for_no_helpers(&docker).await;
+    cleanup_shared_volumes(&docker, &socket_volume, &store_volume).await;
+}
+
+#[tokio::test]
+async fn cancel_removes_an_empty_surviving_volume_without_error() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let Some((docker, socket_volume, store_volume)) =
+        test_docker_with_command(vec!["sh".into(), "-c".into(), "sleep 60".into()]).await
+    else {
+        return;
+    };
+    let _docker_guard = lock_docker().await;
+    repo.create_arena(new_arena(&[("openai", "gpt-5.5", "high")], 1), None)
+        .await
+        .unwrap();
+    let claimed = repo.claim_run().await.unwrap().unwrap();
+    let handle = queue::launch_claimed(&repo, &docker, &claimed, br#"{"schemaVersion":1}"#)
+        .await
+        .unwrap();
+    docker.stop(&handle, Duration::from_secs(5)).await.unwrap();
+    wait_for_stopped(&docker, &handle).await;
+    docker.remove_container_only(&handle).await.unwrap();
+    let volume = handle.volume_name.clone().unwrap();
+    assert!(docker.volume_exists(&volume).await.unwrap());
+
+    let export_root = tempfile::tempdir().unwrap();
+    let report = queue::cancel_run(
+        &repo,
+        &docker,
+        uuid_of(&claimed),
+        Duration::from_secs(5),
+        export_root.path(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.run.status, RunStatus::Cancelled);
+    assert!(report.exported.is_none());
+    assert!(
+        !docker.volume_exists(&volume).await.unwrap(),
+        "an empty surviving volume must be removed without a repeated error"
+    );
+    cleanup_shared_volumes(&docker, &socket_volume, &store_volume).await;
+}
+
+#[tokio::test]
+async fn cancel_quarantines_a_malformed_archive() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let Some((docker, socket_volume, store_volume)) = test_docker().await else {
+        return;
+    };
+    let _docker_guard = lock_docker().await;
+    repo.create_arena(new_arena(&[("openai", "gpt-5.5", "high")], 1), None)
+        .await
+        .unwrap();
+    let claimed = repo.claim_run().await.unwrap().unwrap();
+    let mut spec = LaunchSpec::new(claimed.id.clone(), claimed.arena_id.clone(), STUB_IMAGE);
+    spec.command = Some(vec![
+        "sh".into(),
+        "-c".into(),
+        "mkdir -p /work/artifacts/export/public; \
+         echo ok > /work/artifacts/export/public/result.json; \
+         ln -s /etc/passwd /work/artifacts/export/public/evil; \
+         sleep 60"
+            .into(),
+    ]);
+    let handle = docker.create_run(spec).await.unwrap();
+    docker.start(&handle).await.unwrap();
+    docker
+        .copy_spec(&handle, br#"{"schemaVersion":1}"#)
+        .await
+        .unwrap();
+    repo.mark_running(
+        uuid_of(&claimed),
+        RunContainerRef {
+            container_id: &handle.container_id,
+            volume_name: handle.volume_name.as_deref().unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let export_root = tempfile::tempdir().unwrap();
+    let report = queue::cancel_run(
+        &repo,
+        &docker,
+        uuid_of(&claimed),
+        Duration::from_secs(5),
+        export_root.path(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.run.status, RunStatus::Cancelled);
+    assert!(report.exported.is_none());
+    assert!(matches!(
+        docker.inspect(&handle).await,
+        Err(lmhub_arena::docker::DockerError::ContainerNotFound(_))
+    ));
     cleanup_shared_volumes(&docker, &socket_volume, &store_volume).await;
 }
 
@@ -2242,6 +2468,221 @@ async fn one_bad_archive_does_not_abort_recovery_of_other_runs() {
         docker.inspect(&good_handle).await,
         Err(lmhub_arena::docker::DockerError::ContainerNotFound(_))
     ));
+    cleanup_shared_volumes(&docker, &socket_volume, &store_volume).await;
+}
+
+#[tokio::test]
+async fn recovery_quarantines_only_a_bad_duplicate_and_uses_the_good_one() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let Some((docker, socket_volume, store_volume)) = test_docker().await else {
+        return;
+    };
+    let _docker_guard = lock_docker().await;
+    repo.create_arena(new_arena(&[("openai", "gpt-5.5", "high")], 1), None)
+        .await
+        .unwrap();
+    let claimed = repo.claim_run().await.unwrap().unwrap();
+    let suffix = Uuid::new_v4().simple().to_string();
+
+    // Create the good duplicate first and the bad one second; Docker lists
+    // newest first, so the bad archive is evaluated first.
+    let mut good_spec = LaunchSpec::new(claimed.id.clone(), claimed.arena_id.clone(), STUB_IMAGE);
+    good_spec.command = Some(stub_script());
+    good_spec.container_name = Some(format!("arena-test-good-{suffix}"));
+    good_spec.volume_name = Some(format!("arena-test-good-vol-{suffix}"));
+    let good = docker.create_run(good_spec).await.unwrap();
+    docker.start(&good).await.unwrap();
+    docker
+        .copy_spec(&good, br#"{"schemaVersion":1}"#)
+        .await
+        .unwrap();
+
+    let mut bad_spec = LaunchSpec::new(claimed.id.clone(), claimed.arena_id.clone(), STUB_IMAGE);
+    bad_spec.command = Some(vec![
+        "sh".into(),
+        "-c".into(),
+        "mkdir -p /work/artifacts/export/public; \
+         echo ok > /work/artifacts/export/public/result.json; \
+         ln -s /etc/passwd /work/artifacts/export/public/evil; \
+         sleep 60"
+            .into(),
+    ]);
+    bad_spec.container_name = Some(format!("arena-test-bad-{suffix}"));
+    bad_spec.volume_name = Some(format!("arena-test-bad-vol-{suffix}"));
+    let bad = docker.create_run(bad_spec).await.unwrap();
+    docker.start(&bad).await.unwrap();
+    docker
+        .copy_spec(&bad, br#"{"schemaVersion":1}"#)
+        .await
+        .unwrap();
+    repo.mark_running(
+        uuid_of(&claimed),
+        RunContainerRef {
+            container_id: &good.container_id,
+            volume_name: good.volume_name.as_deref().unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    docker.stop(&good, Duration::from_secs(5)).await.unwrap();
+    docker.stop(&bad, Duration::from_secs(5)).await.unwrap();
+    wait_for_stopped(&docker, &good).await;
+    wait_for_stopped(&docker, &bad).await;
+
+    let recovery_root = tempfile::tempdir().unwrap();
+    let report = queue::recover(&repo, &docker, recovery_root.path())
+        .await
+        .unwrap();
+    assert_eq!(report.recovered.len(), 1);
+    assert_eq!(report.recovered[0].run_id, claimed.id);
+    assert!(report.recovered[0].path.join("public/result.json").exists());
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|issue| issue.run_id == claimed.id && issue.permanent),
+        "the bad duplicate should be recorded/quarantined: {report:?}"
+    );
+    assert!(report.failed.is_empty());
+    assert_eq!(
+        repo.get_run(uuid_of(&claimed)).await.unwrap().status,
+        RunStatus::Running
+    );
+    assert!(matches!(
+        docker.inspect(&good).await,
+        Err(lmhub_arena::docker::DockerError::ContainerNotFound(_))
+    ));
+    assert!(matches!(
+        docker.inspect(&bad).await,
+        Err(lmhub_arena::docker::DockerError::ContainerNotFound(_))
+    ));
+    cleanup_shared_volumes(&docker, &socket_volume, &store_volume).await;
+}
+
+#[tokio::test]
+async fn recovery_promotes_from_a_container_source_without_a_labeled_volume() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let Some((docker, socket_volume, store_volume)) = test_docker().await else {
+        return;
+    };
+    let _docker_guard = lock_docker().await;
+    repo.create_arena(new_arena(&[("openai", "gpt-5.5", "high")], 1), None)
+        .await
+        .unwrap();
+    let claimed = repo.claim_run().await.unwrap().unwrap();
+    let handle = docker
+        .create_run(LaunchSpec::new(
+            claimed.id.clone(),
+            claimed.arena_id.clone(),
+            STUB_IMAGE,
+        ))
+        .await
+        .unwrap();
+    docker.start(&handle).await.unwrap();
+    docker
+        .copy_spec(&handle, br#"{"schemaVersion":1}"#)
+        .await
+        .unwrap();
+    let probe_root = tempfile::tempdir().unwrap();
+    wait_for_export(&docker, &handle, probe_root.path()).await;
+    docker.stop(&handle, Duration::from_secs(5)).await.unwrap();
+    wait_for_stopped(&docker, &handle).await;
+    // Simulate a run whose DB row never learned the volume/label.
+    sqlx::query("UPDATE runs SET volume_name = NULL WHERE id = $1")
+        .bind(uuid_of(&claimed))
+        .execute(repo.pool())
+        .await
+        .unwrap();
+
+    let recovery_root = tempfile::tempdir().unwrap();
+    let report = queue::recover(&repo, &docker, recovery_root.path())
+        .await
+        .unwrap();
+    assert_eq!(report.recovered.len(), 1);
+    let run = repo.get_run(uuid_of(&claimed)).await.unwrap();
+    assert_eq!(run.status, RunStatus::Running);
+    assert!(run.started_at.is_some());
+    assert_eq!(run.volume_name.as_deref(), handle.volume_name.as_deref());
+    cleanup_shared_volumes(&docker, &socket_volume, &store_volume).await;
+}
+
+#[tokio::test]
+async fn reconcile_isolates_a_transient_stop_error_and_continues() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let Some((docker, socket_volume, store_volume)) = test_docker().await else {
+        return;
+    };
+    let _docker_guard = lock_docker().await;
+
+    repo.create_arena(new_arena(&[("openai", "gpt-5.5", "high")], 1), None)
+        .await
+        .unwrap();
+    let bad_run = repo.claim_run().await.unwrap().unwrap();
+    let bad_handle = queue::launch_claimed(&repo, &docker, &bad_run, br#"{"schemaVersion":1}"#)
+        .await
+        .unwrap();
+    let bad_probe = tempfile::tempdir().unwrap();
+    wait_for_export(&docker, &bad_handle, bad_probe.path()).await;
+    repo.mark_finished(uuid_of(&bad_run), finish(Decimal::new(100, 2)))
+        .await
+        .unwrap();
+
+    repo.create_arena(
+        new_arena(&[("anthropic", "claude-sonnet-4-5", "low")], 1),
+        None,
+    )
+    .await
+    .unwrap();
+    let good_run = repo.claim_run().await.unwrap().unwrap();
+    let good_handle = queue::launch_claimed(&repo, &docker, &good_run, br#"{"schemaVersion":1}"#)
+        .await
+        .unwrap();
+    let good_probe = tempfile::tempdir().unwrap();
+    wait_for_export(&docker, &good_handle, good_probe.path()).await;
+    docker
+        .stop(&good_handle, Duration::from_secs(5))
+        .await
+        .unwrap();
+    wait_for_stopped(&docker, &good_handle).await;
+    repo.mark_finished(uuid_of(&good_run), finish(Decimal::new(100, 2)))
+        .await
+        .unwrap();
+
+    let docker = docker.with_stop_fault_for(&bad_run.id, "injected stop failure");
+    let cleanup_root = tempfile::tempdir().unwrap();
+    let report = queue::reconcile(&repo, &docker, cleanup_root.path())
+        .await
+        .unwrap();
+    assert!(
+        report.errors.iter().any(|issue| issue.run_id == bad_run.id),
+        "stop failure should be recorded: {report:?}"
+    );
+    assert!(
+        docker.inspect(&bad_handle).await.is_ok(),
+        "bad run resources must be kept after a transient stop error"
+    );
+    assert!(
+        matches!(
+            docker.inspect(&good_handle).await,
+            Err(lmhub_arena::docker::DockerError::ContainerNotFound(_))
+        ),
+        "the pass must continue to the good run"
+    );
+
+    // Force cleanup of the intentionally stuck bad container.
+    let _ = docker.stop(&bad_handle, Duration::from_secs(1)).await;
+    docker.remove(&bad_handle).await.unwrap();
     cleanup_shared_volumes(&docker, &socket_volume, &store_volume).await;
 }
 

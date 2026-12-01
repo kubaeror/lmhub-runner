@@ -32,7 +32,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
@@ -70,6 +70,9 @@ pub struct LaunchSpec {
     /// stub `node` image has no `arena-llm` group entry.
     pub socket_group: Option<String>,
     pub volume_name: Option<String>,
+    /// Overrides the generated `arena-run-<run_id>` name. Used by the duplicate
+    /// source recovery test; production leaves it `None`.
+    pub container_name: Option<String>,
 }
 
 impl LaunchSpec {
@@ -85,6 +88,7 @@ impl LaunchSpec {
             command: None,
             socket_group: None,
             volume_name: None,
+            container_name: None,
         }
     }
 }
@@ -116,6 +120,23 @@ pub struct LabeledVolume {
     pub name: String,
     pub run_id: String,
     pub arena_id: String,
+}
+
+/// A volume-recovery helper container. `created` is Docker's Unix-seconds
+/// timestamp, used to avoid deleting an in-flight helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperContainer {
+    pub name: String,
+    pub created: Option<i64>,
+}
+
+/// Default age before an orphaned helper container is eligible for cleanup.
+pub const DEFAULT_HELPER_GRACE: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StopFault {
+    run_id: Option<String>,
+    message: String,
 }
 
 /// Minimal runtime state used for cancellation and recovery decisions.
@@ -170,9 +191,11 @@ pub struct DockerRuntime {
     socket_volume: String,
     pnpm_store_volume: String,
     socket_group: String,
+    helper_grace: Duration,
     /// Test-only switch: makes `stop` fail like a daemon error would, so the
     /// queue's "cancel the DB row even if Docker stop fails" path is testable.
-    stop_fault: Option<String>,
+    /// `run_id = None` applies to every run.
+    stop_fault: Option<StopFault>,
 }
 
 impl DockerRuntime {
@@ -192,6 +215,7 @@ impl DockerRuntime {
                 .unwrap_or_else(|| DEFAULT_SOCKET_VOLUME.to_string()),
             pnpm_store_volume: DEFAULT_PNPM_STORE_VOLUME.to_string(),
             socket_group: DEFAULT_SOCKET_GROUP.to_string(),
+            helper_grace: DEFAULT_HELPER_GRACE,
             stop_fault: None,
         })
     }
@@ -244,10 +268,33 @@ impl DockerRuntime {
         self
     }
 
-    /// Test-only fault injection for the stop path.
+    /// Test-only fault injection for the stop path (all runs).
     #[doc(hidden)]
     pub fn with_stop_fault(mut self, message: impl Into<String>) -> Self {
-        self.stop_fault = Some(message.into());
+        self.stop_fault = Some(StopFault {
+            run_id: None,
+            message: message.into(),
+        });
+        self
+    }
+
+    /// Test-only fault injection for one run's stop path.
+    #[doc(hidden)]
+    pub fn with_stop_fault_for(
+        mut self,
+        run_id: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        self.stop_fault = Some(StopFault {
+            run_id: Some(run_id.into()),
+            message: message.into(),
+        });
+        self
+    }
+
+    /// Age after which an orphaned helper container is eligible for cleanup.
+    pub fn with_helper_grace(mut self, grace: Duration) -> Self {
+        self.helper_grace = grace;
         self
     }
 
@@ -329,7 +376,10 @@ impl DockerRuntime {
             .volume_name
             .clone()
             .unwrap_or_else(|| format!("arena-work-{}", spec.run_id));
-        let container_name = format!("arena-run-{}", spec.run_id);
+        let container_name = spec
+            .container_name
+            .clone()
+            .unwrap_or_else(|| format!("arena-run-{}", spec.run_id));
 
         let labels = HashMap::from([
             (RUN_LABEL.to_string(), spec.run_id.clone()),
@@ -516,8 +566,14 @@ impl DockerRuntime {
         handle: &ContainerHandle,
         grace: Duration,
     ) -> Result<ContainerInfo, DockerError> {
-        if let Some(message) = &self.stop_fault {
-            return Err(DockerError::InjectedStopFailure(message.clone()));
+        if let Some(fault) = &self.stop_fault {
+            let applies = fault
+                .run_id
+                .as_deref()
+                .is_none_or(|run_id| run_id == handle.run_id);
+            if applies {
+                return Err(DockerError::InjectedStopFailure(fault.message.clone()));
+            }
         }
         let seconds = i32::try_from(grace.as_secs().max(1)).unwrap_or(i32::MAX);
         let options = StopContainerOptionsBuilder::new().t(seconds).build();
@@ -601,8 +657,8 @@ impl DockerRuntime {
             .collect())
     }
 
-    /// Helper containers left behind by an interrupted volume recovery.
-    pub async fn list_helper_containers(&self) -> Result<Vec<String>, DockerError> {
+    /// Helper containers, including their creation timestamp.
+    pub async fn list_helpers(&self) -> Result<Vec<HelperContainer>, DockerError> {
         let mut filters = HashMap::new();
         filters.insert(
             "label".to_string(),
@@ -616,26 +672,52 @@ impl DockerRuntime {
         Ok(containers
             .into_iter()
             .filter_map(|container| {
-                container
+                let name = container
                     .names
                     .and_then(|names| names.into_iter().next())
-                    .map(|name| name.trim_start_matches('/').to_string())
+                    .map(|name| name.trim_start_matches('/').to_string())?;
+                Some(HelperContainer {
+                    name,
+                    created: container.created,
+                })
             })
             .collect())
     }
 
-    /// Remove any helper containers left by a crashed volume recovery.
+    /// Helper container names (kept for diagnostics/tests).
+    pub async fn list_helper_containers(&self) -> Result<Vec<String>, DockerError> {
+        Ok(self
+            .list_helpers()
+            .await?
+            .into_iter()
+            .map(|helper| helper.name)
+            .collect())
+    }
+
+    /// Remove only helper containers older than [`Self::with_helper_grace`].
+    ///
+    /// A slow/large export can legitimately keep a helper alive for minutes; a
+    /// concurrent reconciliation must never kill an in-flight helper.
     pub async fn cleanup_helper_containers(&self) -> Result<Vec<String>, DockerError> {
-        let helpers = self.list_helper_containers().await?;
-        for name in &helpers {
+        let now = unix_seconds(SystemTime::now());
+        let helpers = self.list_helpers().await?;
+        let mut removed = Vec::new();
+        for helper in helpers {
+            if !helper_is_stale(helper.created, now, self.helper_grace) {
+                continue;
+            }
             let options = RemoveContainerOptionsBuilder::new().force(true).build();
-            match self.docker.remove_container(name, Some(options)).await {
-                Ok(()) => {}
+            match self
+                .docker
+                .remove_container(&helper.name, Some(options))
+                .await
+            {
+                Ok(()) => removed.push(helper.name),
                 Err(error) if is_not_found(&error) => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(helpers)
+        Ok(removed)
     }
 
     /// Every labeled per-run volume, including volumes whose container is gone.
@@ -689,10 +771,11 @@ impl DockerRuntime {
 
     /// Recover an export from a labeled volume whose container is gone.
     ///
-    /// A short-lived helper container mounts the volume read-only at `/work`
-    /// and the normal archive validation/cap applies. The helper is always
-    /// removed; the volume is left for the caller to remove after it owns the
-    /// downloaded copy.
+    /// A long-lived helper container mounts the volume read-only at `/work`
+    /// and the normal archive validation/cap applies. It is explicitly removed
+    /// after the download; `auto_remove` only handles a process crash. Stale
+    /// helpers are cleaned up by [`Self::cleanup_helper_containers`] after the
+    /// configured grace period, so a slow export is never killed mid-download.
     pub async fn download_export_from_volume(
         &self,
         volume: &LabeledVolume,
@@ -705,7 +788,11 @@ impl DockerRuntime {
         let labels = HashMap::from([("lmhub.arena.helper".to_string(), "true".to_string())]);
         let config = ContainerCreateBody {
             image: Some(image),
-            entrypoint: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+            entrypoint: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "while :; do sleep 3600; done".into(),
+            ]),
             labels: Some(labels),
             host_config: Some(HostConfig {
                 network_mode: Some("none".into()),
@@ -837,6 +924,22 @@ impl DockerRuntime {
         }
         Ok(dest.to_path_buf())
     }
+}
+
+fn unix_seconds(now: SystemTime) -> i64 {
+    now.duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// A helper is eligible for cleanup only when its creation time is known and
+/// older than the grace period. Unknown timestamps are left alone.
+fn helper_is_stale(created: Option<i64>, now: i64, grace: Duration) -> bool {
+    let Some(created) = created else {
+        return false;
+    };
+    let grace = i64::try_from(grace.as_secs()).unwrap_or(i64::MAX);
+    now.saturating_sub(created) > grace
 }
 
 fn env_non_empty(name: &str) -> Option<String> {
@@ -1117,6 +1220,15 @@ mod tests {
         std::fs::create_dir(&dest2).unwrap();
         let error = extract_archive(&tar_path, &dest2, 1).unwrap_err();
         assert!(matches!(error, DockerError::EntryTooLarge { .. }));
+    }
+
+    #[test]
+    fn helper_cleanup_only_targets_stale_helpers() {
+        let grace = Duration::from_secs(600);
+        assert!(!helper_is_stale(Some(1_000), 1_000, grace));
+        assert!(!helper_is_stale(Some(1_000), 1_599, grace));
+        assert!(helper_is_stale(Some(1_000), 1_601, grace));
+        assert!(!helper_is_stale(None, 10_000, grace));
     }
 
     #[test]
