@@ -29,6 +29,7 @@
 const fs = require("fs");
 const http = require("http");
 const path = require("path");
+const { createRequire } = require("module");
 
 const [outDirArg, desktopArg, mobileArg] = process.argv.slice(2);
 if (!outDirArg || !desktopArg || !mobileArg) {
@@ -178,16 +179,22 @@ function waitForHttp(url, timeoutMs) {
 }
 
 function loadPlaywright() {
+  // Anchor module resolution at the root-owned /opt/arena tree (or the
+  // configured NODE_PATH), never at the workspace or /work/tmp. NODE_PATH is
+  // passed explicitly by the worker because the sandbox clears the env.
+  const anchor =
+    process.env.ARENA_PLAYWRIGHT_REQUIRE || "/opt/arena/scripts/preview-screenshot.cjs";
+  const arenaRequire = createRequire(anchor);
   const candidates = ["playwright", "playwright-core", "@playwright/test"];
   for (const name of candidates) {
     try {
-      return require(name);
+      return arenaRequire(name);
     } catch {
       // Try the next layout.
     }
   }
   throw new Error(
-    "Playwright is not installed; expected playwright/playwright-core on NODE_PATH"
+    "Playwright is not installed; expected playwright/playwright-core under /opt/arena/node_modules"
   );
 }
 

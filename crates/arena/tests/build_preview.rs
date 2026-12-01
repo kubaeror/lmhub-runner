@@ -14,8 +14,9 @@ use lmhub_core::{Capabilities, ModelInfo};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\narena-build-preview-test";
 
@@ -64,6 +65,8 @@ fn spec() -> RunSpecFile {
             tool_result_max_bytes: 8192,
             run_deadline_secs: 30,
             command_timeout_secs: 10,
+            build_timeout_secs: 600,
+            screenshot_timeout_secs: 120,
         },
         sandbox: RunSpecSandbox {
             allowed_commands: vec!["node".into()],
@@ -105,8 +108,8 @@ struct FakeBuild {
 impl BuildRunner for FakeBuild {
     async fn install(&self, _ctx: &BuildContext) -> Result<BuildCommandResult, BuildError> {
         if let Some(message) = self.install_error {
-            return Err(BuildError::Command {
-                command: "install",
+            return Err(BuildError::Infrastructure {
+                stage: "install",
                 message: message.into(),
             });
         }
@@ -143,6 +146,7 @@ fn runners(build: FakeBuild, screenshots: Arc<FakeShots>) -> WorkerRunners {
     WorkerRunners {
         build: Arc::new(build),
         screenshots,
+        cancel: None,
     }
 }
 
@@ -223,26 +227,92 @@ async fn missing_build_output_is_build_failed() {
 }
 
 #[tokio::test]
-async fn runner_spawn_error_still_writes_terminal_artifacts() {
+async fn runner_spawn_error_is_infrastructure_after_terminal_artifacts() {
     let root = tempfile::tempdir().unwrap();
-    run(
+    let spec_path = write_spec(root.path());
+    let error = run_worker_with_root_and_runners(
+        &spec_path,
         root.path(),
-        FakeBuild {
-            install_exit: Some(0),
-            build_exit: Some(0),
-            build_body: Some("<html></html>"),
-            install_error: Some("pnpm: command not found"),
-        },
-        ok_shots(),
+        runners(
+            FakeBuild {
+                install_exit: Some(0),
+                build_exit: Some(0),
+                build_body: Some("<html></html>"),
+                install_error: Some("pnpm: command not found"),
+            },
+            ok_shots(),
+        ),
     )
-    .await;
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("build infrastructure"),
+        "{error}"
+    );
 
     let result = public_result(root.path());
-    assert_eq!(result["buildStatus"], "install_failed");
+    assert_eq!(result["buildStatus"], "not_run");
+    assert_eq!(result["success"], false);
     let install_log =
         std::fs::read_to_string(root.path().join("artifacts/export/private/install.log")).unwrap();
     assert!(
         install_log.contains("pnpm: command not found"),
+        "{install_log}"
+    );
+}
+
+struct CancelDuringBuild {
+    started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+#[async_trait::async_trait]
+impl BuildRunner for CancelDuringBuild {
+    async fn install(&self, ctx: &BuildContext) -> Result<BuildCommandResult, BuildError> {
+        if let Some(started) = self.started.lock().unwrap().take() {
+            let _ = started.send(());
+        }
+        ctx.cancel.cancelled().await;
+        Err(BuildError::Cancelled { stage: "install" })
+    }
+
+    async fn build(&self, _ctx: &BuildContext) -> Result<BuildCommandResult, BuildError> {
+        panic!("build must not run after cancellation")
+    }
+}
+
+#[tokio::test]
+async fn injected_cancel_during_build_still_writes_terminal_artifacts() {
+    let root = tempfile::tempdir().unwrap();
+    let spec_path = write_spec(root.path());
+    let cancel = CancellationToken::new();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let runners = WorkerRunners {
+        build: Arc::new(CancelDuringBuild {
+            started: Mutex::new(Some(started_tx)),
+        }),
+        screenshots: ok_shots(),
+        cancel: Some(cancel.clone()),
+    };
+    let root_path = root.path().to_path_buf();
+    let worker = tokio::spawn(async move {
+        run_worker_with_root_and_runners(&spec_path, &root_path, runners).await
+    });
+    started_rx.await.unwrap();
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), worker)
+        .await
+        .expect("worker did not stop after cancellation")
+        .unwrap()
+        .unwrap();
+
+    let result = public_result(root.path());
+    assert_eq!(result["buildStatus"], "timeout");
+    assert_eq!(result["success"], false);
+    assert_eq!(result["previewAvailable"], false);
+    let install_log =
+        std::fs::read_to_string(root.path().join("artifacts/export/private/install.log")).unwrap();
+    assert!(
+        install_log.contains("cancelled by worker shutdown"),
         "{install_log}"
     );
 }
@@ -285,6 +355,7 @@ async fn non_static_output_makes_the_preview_unavailable_without_failing_the_run
     let runners = WorkerRunners {
         build: Arc::new(ServerOutputBuild),
         screenshots: ok_shots(),
+        cancel: None,
     };
     run_worker_with_root_and_runners(&spec_path, root.path(), runners)
         .await

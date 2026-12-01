@@ -445,7 +445,22 @@ pub struct RunSpecLimits {
     pub max_history_tokens: Option<u64>,
     pub tool_result_max_bytes: u64,
     pub run_deadline_secs: u64,
+    /// Timeout for one agent `run_command` tool call.
     pub command_timeout_secs: u64,
+    /// Offline install/build phase timeout (backend `BUILD_TIMEOUT_SECS`).
+    #[serde(default = "default_build_timeout_secs")]
+    pub build_timeout_secs: u64,
+    /// Static preview screenshot timeout.
+    #[serde(default = "default_screenshot_timeout_secs")]
+    pub screenshot_timeout_secs: u64,
+}
+
+fn default_build_timeout_secs() -> u64 {
+    600
+}
+
+fn default_screenshot_timeout_secs() -> u64 {
+    120
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -893,6 +908,34 @@ mod tests {
             Some("16.4.6")
         );
         assert_eq!(task.source_max_bytes, Some(1024));
+    }
+
+    #[test]
+    fn run_spec_limits_default_build_and_screenshot_timeouts() {
+        let limits: RunSpecLimits = serde_json::from_value(serde_json::json!({
+            "maxTurns": 5,
+            "maxOutputTokens": 1024,
+            "maxHistoryTokens": null,
+            "toolResultMaxBytes": 8192,
+            "runDeadlineSecs": 900,
+            "commandTimeoutSecs": 90
+        }))
+        .unwrap();
+        assert_eq!(limits.build_timeout_secs, 600);
+        assert_eq!(limits.screenshot_timeout_secs, 120);
+        let explicit: RunSpecLimits = serde_json::from_value(serde_json::json!({
+            "maxTurns": 5,
+            "maxOutputTokens": 1024,
+            "maxHistoryTokens": null,
+            "toolResultMaxBytes": 8192,
+            "runDeadlineSecs": 900,
+            "commandTimeoutSecs": 90,
+            "buildTimeoutSecs": 42,
+            "screenshotTimeoutSecs": 7
+        }))
+        .unwrap();
+        assert_eq!(explicit.build_timeout_secs, 42);
+        assert_eq!(explicit.screenshot_timeout_secs, 7);
     }
 
     #[test]

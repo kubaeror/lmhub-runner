@@ -79,6 +79,8 @@ fn mock_spec(task_prompt: &str) -> RunSpecFile {
             tool_result_max_bytes: 8192,
             run_deadline_secs: 30,
             command_timeout_secs: 10,
+            build_timeout_secs: 600,
+            screenshot_timeout_secs: 120,
         },
         sandbox: RunSpecSandbox {
             allowed_commands: vec!["node".into()],
@@ -159,6 +161,7 @@ fn test_runners() -> WorkerRunners {
     WorkerRunners {
         build: Arc::new(TestBuild),
         screenshots: Arc::new(TestScreenshots),
+        cancel: None,
     }
 }
 

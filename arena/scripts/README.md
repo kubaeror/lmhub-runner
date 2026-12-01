@@ -2,8 +2,11 @@
 
 ## `preview-screenshot.cjs`
 
-Embedded into `lmhub-runner` at compile time and written to the worker's
-`/work/tmp` before use. The worker runs it as the unprivileged `agent` user:
+Embedded into `lmhub-runner` at compile time and installed into a root-owned
+0755 directory (`/opt/arena/scripts` in the image, or
+`<work-root>/.arena-root/scripts` outside it) before use. It never lives in
+`/work/tmp`, which is agent-writable. The worker runs it as the unprivileged
+`agent` user:
 
 ```bash
 node preview-screenshot.cjs <out-dir> <desktop.png> <mobile.png>
@@ -20,10 +23,15 @@ node preview-screenshot.cjs <out-dir> <desktop.png> <mobile.png>
   except SETUID/SETGID (which the root worker needs to drop privileges). The
   container and sandbox limits are the security boundary; Chromium itself runs
   unprivileged.
-- Playwright must be resolvable from the script. The backend image installs it
-  and exposes it through `NODE_PATH` (`/opt/arena/node_modules` or
-  `ARENA_PLAYWRIGHT_NODE_PATH`). The script never touches the network: the only
-  URL opened is the loopback static server.
+- Playwright is resolved with `createRequire` anchored at
+  `/opt/arena/scripts/preview-screenshot.cjs` and through the explicitly passed
+  `NODE_PATH=/opt/arena/node_modules` (overridable with
+  `ARENA_PLAYWRIGHT_NODE_PATH`). It never resolves from the workspace or
+  `/work/tmp`.
+- The worker passes
+  `PLAYWRIGHT_BROWSERS_PATH=/opt/arena/ms-playwright`
+  (`ARENA_PLAYWRIGHT_BROWSERS_PATH` overrides it). The script never touches the
+  network: the only URL opened is the loopback static server.
 
 ## Offline pnpm store
 

@@ -928,30 +928,37 @@ fn package_export_with_observer(
     // ---- preview: validated tar first, manifest marker last ---------------
     let preview_target = preview_dir.join("preview.tar.gz");
     let mut preview_ready = request.preview.available();
-    if preview_ready {
-        if let Some(source) = &request.preview.tar_path {
-            if source != &preview_target {
-                copy_file(source, &preview_target)?;
-            }
-            match validate_preview_tar(&preview_target, DEFAULT_PREVIEW_MAX_BYTES) {
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "worker preview tar failed validation; not publishing it");
-                    preview_ready = false;
+    let mut write_preview = || -> Result<(), ExportError> {
+        if preview_ready {
+            if let Some(source) = &request.preview.tar_path {
+                if source != &preview_target {
+                    copy_file(source, &preview_target)?;
                 }
+                match validate_preview_tar(&preview_target, DEFAULT_PREVIEW_MAX_BYTES) {
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "worker preview tar failed validation; not publishing it");
+                        preview_ready = false;
+                    }
+                }
+            } else {
+                preview_ready = false;
             }
-        } else {
-            preview_ready = false;
         }
-    }
-    if preview_ready {
-        match (&request.preview.desktop_png, &request.preview.mobile_png) {
-            (Some(desktop), Some(mobile)) => {
-                write_bytes(&public_dir.join("preview-desktop.png"), desktop)?;
-                write_bytes(&public_dir.join("preview-mobile.png"), mobile)?;
+        if preview_ready {
+            match (&request.preview.desktop_png, &request.preview.mobile_png) {
+                (Some(desktop), Some(mobile)) => {
+                    write_bytes(&public_dir.join("preview-desktop.png"), desktop)?;
+                    write_bytes(&public_dir.join("preview-mobile.png"), mobile)?;
+                }
+                _ => preview_ready = false,
             }
-            _ => preview_ready = false,
         }
+        Ok(())
+    };
+    if let Err(error) = write_preview() {
+        cleanup_failed_export(&private_dir, &public_dir, &preview_dir);
+        return Err(error);
     }
     if !preview_ready {
         let _ = std::fs::remove_file(&preview_target);
@@ -1579,6 +1586,7 @@ mod tests {
             manifest: Some(manifest),
             desktop_png: Some(vec![0x89, b'P', b'N', b'G']),
             mobile_png: Some(vec![0x89, b'P', b'N', b'G']),
+            capture_ms: 9,
             error: None,
         };
         let build = BuildArtifacts {
@@ -1590,6 +1598,7 @@ mod tests {
             install_log: "install".into(),
             build_log: "build".into(),
             dependency_check: Default::default(),
+            infrastructure_error: None,
         };
         let finished = pipeline_finished_at(&doc().started_at, 5 + 7 + 11 + 9).unwrap();
         let request = ExportRequest {
@@ -1653,6 +1662,8 @@ mod tests {
                 tool_result_max_bytes: 8192,
                 run_deadline_secs: 30,
                 command_timeout_secs: 10,
+                build_timeout_secs: 600,
+                screenshot_timeout_secs: 120,
             },
             sandbox: crate::types::RunSpecSandbox {
                 allowed_commands: vec!["node".into()],

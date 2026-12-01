@@ -25,6 +25,40 @@ pub struct CommandOutcome {
     pub stderr_bytes: u64,
 }
 
+/// Resource limits installed in the child before exec.
+///
+/// Agent tool commands keep the historical 2 GiB / 64 MiB / 1024 limits; the
+/// worker's fixed build and screenshot commands opt into
+/// [`CommandLimits::worker`] (4 GiB / 512 MiB / 4096) so Next.js and Chromium
+/// are not starved by limits meant for model-issued commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandLimits {
+    pub address_space_bytes: u64,
+    pub file_size_bytes: u64,
+    pub open_files: u64,
+}
+
+impl CommandLimits {
+    /// Limits for fixed worker build/screenshot commands.
+    pub const fn worker() -> Self {
+        Self {
+            address_space_bytes: 4 * 1024 * 1024 * 1024,
+            file_size_bytes: 512 * 1024 * 1024,
+            open_files: 4096,
+        }
+    }
+}
+
+impl Default for CommandLimits {
+    fn default() -> Self {
+        Self {
+            address_space_bytes: 2 * 1024 * 1024 * 1024,
+            file_size_bytes: 64 * 1024 * 1024,
+            open_files: 1024,
+        }
+    }
+}
+
 impl CommandOutcome {
     pub fn success(&self) -> bool {
         !self.timed_out && self.exit_code == Some(0)
@@ -131,6 +165,7 @@ pub async fn run_allowlisted(
     runtime: &crate::runtime::SandboxRuntime,
     run_as_uid: Option<u32>,
     run_as_gid: Option<u32>,
+    limits: CommandLimits,
 ) -> Result<CommandOutcome> {
     run_internal(
         argv,
@@ -145,6 +180,7 @@ pub async fn run_allowlisted(
         run_as_uid,
         run_as_gid,
         &[],
+        limits,
     )
     .await
 }
@@ -169,10 +205,11 @@ pub async fn run_fixed_command(
     run_as_uid: Option<u32>,
     run_as_gid: Option<u32>,
     extra_env: &[(String, String)],
+    limits: CommandLimits,
 ) -> Result<CommandOutcome> {
     run_internal(
         argv, None, jail_root, cwd, tmp_dir, home_dir, timeout, out_id, runtime, run_as_uid,
-        run_as_gid, extra_env,
+        run_as_gid, extra_env, limits,
     )
     .await
 }
@@ -191,6 +228,7 @@ async fn run_internal(
     run_as_uid: Option<u32>,
     run_as_gid: Option<u32>,
     extra_env: &[(String, String)],
+    limits: CommandLimits,
 ) -> Result<CommandOutcome> {
     let Some(program) = argv.first() else {
         return Err(CoreError::Sandbox("argv must not be empty".into()));
@@ -341,9 +379,9 @@ async fn run_internal(
                         return Err(std::io::Error::last_os_error());
                     }
                 }
-                set_rlimit(libc::RLIMIT_AS as u64, 2 * 1024 * 1024 * 1024);
+                set_rlimit(libc::RLIMIT_AS as u64, limits.address_space_bytes);
                 set_rlimit(libc::RLIMIT_CPU as u64, cpu_secs);
-                set_rlimit(libc::RLIMIT_FSIZE as u64, 64 * 1024 * 1024);
+                set_rlimit(libc::RLIMIT_FSIZE as u64, limits.file_size_bytes);
                 // Deliberately NO `RLIMIT_NPROC`: it counts tasks per *real
                 // UID* (globally, not per process group), so on a machine
                 // whose user already runs hundreds of tasks it makes even
@@ -351,7 +389,7 @@ async fn run_internal(
                 // are contained by the process-group SIGTERM/SIGKILL on
                 // timeout plus the address-space/CPU limits; in legacy mode
                 // seccomp additionally denies namespace-creating clone flags.
-                set_rlimit(libc::RLIMIT_NOFILE as u64, 1024);
+                set_rlimit(libc::RLIMIT_NOFILE as u64, limits.open_files);
                 if install_seccomp {
                     // Only in legacy mode: bwrap itself needs unshare/clone-
                     // with-namespace-flags to create its sandbox, so the
@@ -710,6 +748,7 @@ mod tests {
             runtime,
             None,
             None,
+            CommandLimits::default(),
         )
         .await
     }
@@ -729,6 +768,7 @@ mod tests {
             &SandboxRuntime::Legacy,
             None,
             None,
+            CommandLimits::default(),
         )
         .await;
         assert!(err.is_err());
@@ -754,6 +794,7 @@ mod tests {
             &SandboxRuntime::Legacy,
             None,
             None,
+            CommandLimits::default(),
         )
         .await
         .unwrap_err();
@@ -822,6 +863,7 @@ mod tests {
                 ("ARENA_BUILD_FLAG".into(), "1".into()),
                 ("HOME".into(), "/etc".into()),
             ],
+            CommandLimits::worker(),
         )
         .await
         .unwrap();
@@ -830,6 +872,45 @@ mod tests {
         assert!(text.contains('1'), "{text}");
         assert!(text.contains(&home.to_string_lossy().to_string()), "{text}");
         assert!(!text.contains("/etc"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn fixed_command_installs_worker_resource_limits() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let out = run_fixed_command(
+            &[
+                "node".to_string(),
+                "-e".to_string(),
+                "console.log(require('fs').readFileSync('/proc/self/limits', 'utf8'))".to_string(),
+            ],
+            tmp.path(),
+            tmp.path(),
+            &tmp.path().join("t"),
+            &tmp.path().join("h"),
+            Duration::from_secs(30),
+            "x2c",
+            &SandboxRuntime::Legacy,
+            None,
+            None,
+            &[],
+            CommandLimits::worker(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        let limits = read_capture_tail(&out.stdout_path, 10_000);
+        let line = |prefix: &str| -> &str {
+            limits
+                .lines()
+                .find(|line| line.starts_with(prefix))
+                .unwrap_or_else(|| panic!("missing {prefix}: {limits}"))
+        };
+        assert!(line("Max address space").contains("4294967296"), "{limits}");
+        assert!(line("Max file size").contains("536870912"), "{limits}");
+        assert!(line("Max open files").contains("4096"), "{limits}");
     }
 
     #[tokio::test]
@@ -1035,6 +1116,7 @@ mod tests {
             &SandboxRuntime::Legacy,
             None,
             None,
+            CommandLimits::default(),
         )
         .await
         .unwrap();

@@ -1338,6 +1338,7 @@ impl ToolRuntime {
             &self.config.runtime,
             self.config.run_as_uid,
             self.config.run_as_gid,
+            crate::proc::CommandLimits::default(),
         )
         .await;
 

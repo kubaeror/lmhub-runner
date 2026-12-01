@@ -24,6 +24,7 @@ use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// Built-in package store inside the worker volume.
 pub const PNPM_STORE_DIR: &str = ".pnpm-store";
@@ -50,6 +51,9 @@ pub struct BuildContext {
     pub run_as_uid: Option<u32>,
     pub run_as_gid: Option<u32>,
     pub timeout: Duration,
+    /// Set by SIGTERM or an embedding test; pending commands are killed and
+    /// the phase becomes `timeout` while terminal artifacts still land.
+    pub cancel: CancellationToken,
 }
 
 impl BuildContext {
@@ -95,13 +99,18 @@ pub trait BuildRunner: Send + Sync {
     async fn build(&self, ctx: &BuildContext) -> Result<BuildCommandResult, BuildError>;
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum BuildError {
-    #[error("cannot run {command}: {message}")]
-    Command {
-        command: &'static str,
+    /// Environment/worker problem (missing pnpm, spawn failure, sandbox
+    /// unavailable). The worker must exit non-zero after writing terminal
+    /// artifacts instead of classifying this as a benchmark build failure.
+    #[error("{stage} infrastructure error: {message}")]
+    Infrastructure {
+        stage: &'static str,
         message: String,
     },
+    #[error("{stage} cancelled")]
+    Cancelled { stage: &'static str },
 }
 
 /// Everything the exporter needs from the install/build phase.
@@ -117,6 +126,9 @@ pub struct BuildArtifacts {
     /// Redacted and capped to [`LOG_MAX_BYTES`].
     pub build_log: String,
     pub dependency_check: DependencyCheck,
+    /// Set only for missing/unexecutable tooling or spawn/sandbox failures.
+    /// The worker still exports terminal artifacts, then exits non-zero.
+    pub infrastructure_error: Option<String>,
 }
 
 impl BuildArtifacts {
@@ -130,6 +142,7 @@ impl BuildArtifacts {
             install_log: NOT_RUN_LOG.to_string(),
             build_log: NOT_RUN_LOG.to_string(),
             dependency_check: DependencyCheck::default(),
+            infrastructure_error: None,
         }
     }
 }
@@ -144,10 +157,21 @@ pub async fn run_build(
 
     let install = match runner.install(ctx).await {
         Ok(result) => result,
-        Err(error) => {
-            artifacts.status = BuildStatus::InstallFailed;
-            artifacts.install_log = redacted_capped(&format!("arena build runner: {error}\n"));
-            artifacts.build_log = "not run: install failed\n".to_string();
+        Err(BuildError::Infrastructure { stage, message }) => {
+            artifacts.status = BuildStatus::NotRun;
+            artifacts.infrastructure_error = Some(format!("{stage}: {message}"));
+            artifacts.install_log = redacted_capped(&format!(
+                "arena build infrastructure error ({stage}): {message}\n"
+            ));
+            artifacts.build_log = "not run: install infrastructure error\n".to_string();
+            artifacts.dependency_check = dependency_check(&ctx.workspace, task);
+            return artifacts;
+        }
+        Err(BuildError::Cancelled { stage }) => {
+            artifacts.status = BuildStatus::Timeout;
+            artifacts.install_log =
+                redacted_capped(&format!("{stage} cancelled by worker shutdown\n"));
+            artifacts.build_log = "not run: install cancelled\n".to_string();
             artifacts.dependency_check = dependency_check(&ctx.workspace, task);
             return artifacts;
         }
@@ -171,9 +195,19 @@ pub async fn run_build(
 
     let build = match runner.build(ctx).await {
         Ok(result) => result,
-        Err(error) => {
-            artifacts.status = BuildStatus::BuildFailed;
-            artifacts.build_log = redacted_capped(&format!("arena build runner: {error}\n"));
+        Err(BuildError::Infrastructure { stage, message }) => {
+            artifacts.status = BuildStatus::NotRun;
+            artifacts.infrastructure_error = Some(format!("{stage}: {message}"));
+            artifacts.build_log = redacted_capped(&format!(
+                "arena build infrastructure error ({stage}): {message}\n"
+            ));
+            artifacts.dependency_check = dependency_check(&ctx.workspace, task);
+            return artifacts;
+        }
+        Err(BuildError::Cancelled { stage }) => {
+            artifacts.status = BuildStatus::Timeout;
+            artifacts.build_log =
+                redacted_capped(&format!("{stage} cancelled by worker shutdown\n"));
             artifacts.dependency_check = dependency_check(&ctx.workspace, task);
             return artifacts;
         }
@@ -230,10 +264,11 @@ impl SandboxBuildRunner {
         &self,
         ctx: &BuildContext,
         argv: Vec<String>,
-        command: &'static str,
+        stage: &'static str,
         out_id: &str,
     ) -> Result<BuildCommandResult, BuildError> {
-        let outcome = lmhub_sandbox::proc::run_fixed_command(
+        let extra_env = build_env();
+        let execute = lmhub_sandbox::proc::run_fixed_command(
             &argv,
             &ctx.workspace,
             &ctx.workspace,
@@ -244,13 +279,17 @@ impl SandboxBuildRunner {
             &lmhub_sandbox::SandboxRuntime::Legacy,
             ctx.run_as_uid,
             ctx.run_as_gid,
-            &build_env(),
-        )
-        .await
-        .map_err(|error| BuildError::Command {
-            command,
-            message: error.to_string(),
-        })?;
+            &extra_env,
+            lmhub_sandbox::proc::CommandLimits::worker(),
+        );
+        tokio::pin!(execute);
+        let outcome = tokio::select! {
+            _ = ctx.cancel.cancelled() => return Err(BuildError::Cancelled { stage }),
+            result = &mut execute => result.map_err(|error| BuildError::Infrastructure {
+                stage,
+                message: error.to_string(),
+            })?,
+        };
 
         let stdout = read_capped(&outcome.stdout_path, LOG_MAX_BYTES);
         let stderr = read_capped(&outcome.stderr_path, LOG_MAX_BYTES);
@@ -384,10 +423,52 @@ pub fn dependency_check(workspace: &Path, task: &RunSpecTask) -> DependencyCheck
     }
 }
 
+/// Cap for the dependency-check `package.json` read.
+pub const MAX_PACKAGE_JSON_BYTES: u64 = 1024 * 1024;
+
+/// Read a regular file without following a symlink and without unbounded
+/// allocation. A symlink/FIFO/oversized file simply yields `None`; the check
+/// then reports every expected pin as missing rather than failing the build.
+fn read_regular_nofollow_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(_) => return None,
+        }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return None;
+        }
+        std::fs::File::open(path).ok()?
+    };
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
 /// Merge `dependencies` and `devDependencies` into one name → version map.
 fn read_package_versions(workspace: &Path) -> Option<BTreeMap<String, String>> {
     let path = workspace.join("package.json");
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = read_regular_nofollow_capped(&path, MAX_PACKAGE_JSON_BYTES)?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let mut versions = BTreeMap::new();
     for section in ["dependencies", "devDependencies"] {
@@ -462,13 +543,7 @@ mod tests {
     impl BuildRunner for FakeRunner {
         async fn install(&self, _ctx: &BuildContext) -> Result<BuildCommandResult, BuildError> {
             self.calls.lock().unwrap().push("install");
-            match &self.install {
-                Ok(result) => Ok(result.clone()),
-                Err(error) => Err(BuildError::Command {
-                    command: "install",
-                    message: error.to_string(),
-                }),
-            }
+            self.install.clone()
         }
 
         async fn build(&self, _ctx: &BuildContext) -> Result<BuildCommandResult, BuildError> {
@@ -478,13 +553,7 @@ mod tests {
                 std::fs::create_dir_all(&out).unwrap();
                 std::fs::write(out.join("index.html"), "<html></html>").unwrap();
             }
-            match &self.build {
-                Ok(result) => Ok(result.clone()),
-                Err(error) => Err(BuildError::Command {
-                    command: "build",
-                    message: error.to_string(),
-                }),
-            }
+            self.build.clone()
         }
     }
 
@@ -498,6 +567,7 @@ mod tests {
             run_as_uid: None,
             run_as_gid: None,
             timeout: Duration::from_secs(30),
+            cancel: CancellationToken::new(),
         }
     }
 
@@ -612,12 +682,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runner_errors_are_terminal_build_results_with_safe_logs() {
+    async fn infrastructure_errors_are_not_benchmark_failures() {
         let dir = tempfile::tempdir().unwrap();
         setup(dir.path());
         let runner = FakeRunner {
-            install: Err(BuildError::Command {
-                command: "install",
+            install: Err(BuildError::Infrastructure {
+                stage: "install",
                 message: "pnpm is unavailable".into(),
             }),
             build: Ok(ok(1)),
@@ -625,9 +695,29 @@ mod tests {
             create_entry: true,
         };
         let artifacts = run_build(&runner, &context(dir.path()), &task()).await;
-        assert_eq!(artifacts.status, BuildStatus::InstallFailed);
+        assert_eq!(artifacts.status, BuildStatus::NotRun);
+        assert_eq!(
+            artifacts.infrastructure_error.as_deref(),
+            Some("install: pnpm is unavailable")
+        );
         assert!(artifacts.install_log.contains("pnpm is unavailable"));
         assert_eq!(artifacts.install_exit_code, None);
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_build_is_timeout_and_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        setup(dir.path());
+        let runner = FakeRunner {
+            install: Ok(ok(7)),
+            build: Err(BuildError::Cancelled { stage: "build" }),
+            calls: Mutex::new(Vec::new()),
+            create_entry: true,
+        };
+        let artifacts = run_build(&runner, &context(dir.path()), &task()).await;
+        assert_eq!(artifacts.status, BuildStatus::Timeout);
+        assert!(artifacts.build_log.contains("cancelled by worker shutdown"));
+        assert!(artifacts.infrastructure_error.is_none());
     }
 
     #[tokio::test]
@@ -680,6 +770,32 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn dependency_check_refuses_symlinked_and_oversized_package_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-package.json");
+        std::fs::write(
+            &real,
+            r#"{"dependencies":{"next":"16.4.6"},"devDependencies":{"@types/node":"24.19.4"}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("package.json")).unwrap();
+        let check = dependency_check(dir.path(), &task());
+        assert_eq!(check.missing, vec!["@types/node", "next"]);
+        assert!(check.extra.is_empty());
+        assert!(check.wrong_versions.is_empty());
+
+        std::fs::remove_file(dir.path().join("package.json")).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            vec![b' '; (MAX_PACKAGE_JSON_BYTES + 1) as usize],
+        )
+        .unwrap();
+        let check = dependency_check(dir.path(), &task());
+        assert_eq!(check.missing, vec!["@types/node", "next"]);
+    }
+
     #[test]
     fn dependency_check_missing_package_json_reports_all_expected_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -700,6 +816,7 @@ mod tests {
             run_as_uid: Some(1001),
             run_as_gid: Some(1001),
             timeout: Duration::from_secs(30),
+            cancel: CancellationToken::new(),
         };
         assert_eq!(
             ctx.install_argv(),

@@ -78,6 +78,8 @@ pub enum WorkerError {
     Agent(String),
     #[error("agent terminal artifacts could not be persisted: {0}")]
     Persistence(String),
+    #[error("build infrastructure failed after terminal artifacts were written: {0}")]
+    BuildInfrastructure(String),
     #[error(transparent)]
     Export(#[from] ExportError),
     #[error("worker layout error: {path}: {source}")]
@@ -113,6 +115,9 @@ pub async fn run_worker(spec_path: &Path) -> Result<(), WorkerError> {
 pub struct WorkerRunners {
     pub build: Arc<dyn BuildRunner>,
     pub screenshots: Arc<dyn Screenshotter>,
+    /// Optional external shutdown token for embedding/tests. `None` creates a
+    /// fresh token wired to SIGTERM/INT.
+    pub cancel: Option<CancellationToken>,
 }
 
 impl WorkerRunners {
@@ -120,6 +125,7 @@ impl WorkerRunners {
         Self {
             build: Arc::new(SandboxBuildRunner),
             screenshots: Arc::new(PlaywrightScreenshotter),
+            cancel: None,
         }
     }
 }
@@ -130,10 +136,13 @@ impl Default for WorkerRunners {
     }
 }
 
-/// Run the worker against an explicit root with production runners. This is
-/// the **test/tooling** entrypoint: it bypasses both the production root
-/// requirement and the production-only agent process sweep, so root CI tests
-/// cannot kill sibling tests' UID-1001 children.
+/// Run the worker against an explicit root with **production** build and
+/// screenshot runners. This is the **test/tooling** entrypoint: it bypasses
+/// both the production root requirement and the production-only agent process
+/// sweep, so root CI tests cannot kill sibling tests' UID-1001 children.
+///
+/// Callers that need deterministic fakes (no pnpm/Chromium) must use
+/// [`run_worker_with_root_and_runners`].
 pub async fn run_worker_with_root(spec_path: &Path, work_root: &Path) -> Result<(), WorkerError> {
     run_worker_with_root_and_runners(spec_path, work_root, WorkerRunners::production()).await
 }
@@ -224,8 +233,10 @@ async fn run_worker_inner(
         tmp_dir: Some(layout.tmp_dir.clone()),
     };
 
-    let cancel = CancellationToken::new();
-    let signal_task = spawn_shutdown_listener(cancel.clone());
+    let cancel = runners.cancel.clone().unwrap_or_default();
+    // Keep the signal listener alive through build/screenshot/export so
+    // SIGTERM kills the active phase and still lets terminal artifacts land.
+    let _signal_task = AbortOnDrop(spawn_shutdown_listener(cancel.clone()));
 
     // Persisted events stay in the run dir; stdout carries the same JSONL
     // stream (minus UI-only LlmDelta) for the backend's live SSE bridge.
@@ -251,12 +262,11 @@ async fn run_worker_inner(
         max_history_tokens: spec.limits.max_history_tokens,
         tool_result_max_bytes: spec.limits.tool_result_max_bytes,
         deadline: Duration::from_secs(spec.limits.run_deadline_secs.max(1)),
-        cancel,
+        cancel: cancel.clone(),
         sandbox,
     };
 
     let outcome_result = execute(run_spec, Some(event_tx)).await;
-    signal_task.abort();
     match tokio::time::timeout(Duration::from_secs(2), &mut printer).await {
         Ok(_) => {}
         Err(_) => printer.abort(),
@@ -275,7 +285,8 @@ async fn run_worker_inner(
 
     // Clean process state before build/screenshot. A failed install/build is a
     // benchmark result, so `run_build` always returns terminal artifacts.
-    let command_timeout = Duration::from_secs(spec.limits.command_timeout_secs.max(1));
+    let build_timeout = Duration::from_secs(spec.limits.build_timeout_secs.max(1));
+    let screenshot_timeout = Duration::from_secs(spec.limits.screenshot_timeout_secs.max(1));
     let build_context = BuildContext {
         workspace: layout.workspace.clone(),
         work_root: work_root.clone(),
@@ -284,16 +295,17 @@ async fn run_worker_inner(
         tmp_dir: layout.tmp_dir.clone(),
         run_as_uid,
         run_as_gid,
-        timeout: command_timeout,
+        timeout: build_timeout,
+        cancel: cancel.clone(),
     };
     let build = run_build(runners.build.as_ref(), &build_context, &spec.task).await;
 
     let out_dir = layout.workspace.join("out");
     let preview_dir = layout.export_root.join("preview");
-    let screenshot_started = Instant::now();
     let preview = package_preview(
         &PreviewContext {
             workspace: &layout.workspace,
+            work_root: &work_root,
             out_dir: &out_dir,
             preview_dir: &preview_dir,
             tmp_dir: &layout.tmp_dir,
@@ -304,18 +316,15 @@ async fn run_worker_inner(
             task_id: &spec.task.id,
             run_as_uid,
             run_as_gid,
-            timeout: command_timeout,
+            timeout: screenshot_timeout,
             max_bytes: DEFAULT_PREVIEW_MAX_BYTES,
+            cancel: cancel.clone(),
         },
         runners.screenshots.as_ref(),
         &build,
     )
     .await;
-    let screenshot_ms = if preview.status == crate::types::PreviewStatus::NotRun {
-        0
-    } else {
-        u64::try_from(screenshot_started.elapsed().as_millis()).unwrap_or(u64::MAX)
-    };
+    let screenshot_ms = preview.capture_ms;
 
     let agent_ms = outcome.stats.duration_ms.unwrap_or(0);
     let finished_at = pipeline_finished_at(
@@ -346,7 +355,19 @@ async fn run_worker_inner(
         result = %report.public_dir.join("result.json").display(),
         "arena worker export complete"
     );
+    if let Some(error) = &build.infrastructure_error {
+        return Err(WorkerError::BuildInfrastructure(error.clone()));
+    }
     Ok(())
+}
+
+/// Aborts the shutdown listener on every return path, including errors.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -747,7 +768,7 @@ async fn kill_agent_processes(_agent_uid: u32) {}
 fn spawn_shutdown_listener(cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
-        tracing::warn!("arena worker received a shutdown signal; cancelling the agent");
+        tracing::warn!("arena worker received a shutdown signal; cancelling the run");
         cancel.cancel();
     })
 }
@@ -1084,6 +1105,8 @@ mod tests {
                 tool_result_max_bytes: 8192,
                 run_deadline_secs: 30,
                 command_timeout_secs: 10,
+                build_timeout_secs: 600,
+                screenshot_timeout_secs: 120,
             },
             sandbox: RunSpecSandbox {
                 allowed_commands: vec!["node".into()],

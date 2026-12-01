@@ -21,7 +21,8 @@ use async_trait::async_trait;
 use lmhub_core::now_ts;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 /// Desktop viewport required by the display contract.
 pub const DESKTOP_VIEWPORT: (u32, u32) = (1440, 900);
@@ -32,8 +33,18 @@ pub const PREVIEW_ENTRY: &str = "index.html";
 /// Checked-in screenshot driver, embedded so the worker never depends on the
 /// source tree being present in the image.
 pub const SCREENSHOT_SCRIPT: &str = include_str!("../../../arena/scripts/preview-screenshot.cjs");
-/// Optional Playwright module directory for images that install it globally.
+/// Playwright module directory installed in the backend image. It is always
+/// passed explicitly; the child never resolves modules from the workspace/tmp.
 pub const DEFAULT_PLAYWRIGHT_NODE_PATH: &str = "/opt/arena/node_modules";
+/// Browser cache baked into the image (agent-readable).
+pub const DEFAULT_PLAYWRIGHT_BROWSERS_PATH: &str = "/opt/arena/ms-playwright";
+/// Root-owned, agent-readable driver directory in the image.
+pub const DEFAULT_ARENA_SCRIPTS_DIR: &str = "/opt/arena/scripts";
+/// Absolute anchor used by the driver's `createRequire`.
+pub const DEFAULT_PLAYWRIGHT_REQUIRE_ANCHOR: &str = "/opt/arena/scripts/preview-screenshot.cjs";
+/// Fallback root outside `/work/tmp` when `/opt/arena` is unavailable (tests,
+/// local tooling). Created root-owned (or current-user-owned outside root).
+pub const FALLBACK_ARENA_ROOT: &str = ".arena-root";
 
 /// PNG magic. Screenshots are binary, but a corrupt/empty capture must not be
 /// published.
@@ -51,9 +62,10 @@ pub struct StaticPreview {
 }
 
 /// Everything preview packaging needs from the worker.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PreviewContext<'a> {
     pub workspace: &'a Path,
+    pub work_root: &'a Path,
     pub out_dir: &'a Path,
     pub preview_dir: &'a Path,
     pub tmp_dir: &'a Path,
@@ -66,6 +78,7 @@ pub struct PreviewContext<'a> {
     pub run_as_gid: Option<u32>,
     pub timeout: Duration,
     pub max_bytes: u64,
+    pub cancel: CancellationToken,
 }
 
 /// Result of the preview phase. Only `available()` is published.
@@ -78,6 +91,8 @@ pub struct PreviewArtifacts {
     pub manifest: Option<PreviewManifest>,
     pub desktop_png: Option<Vec<u8>>,
     pub mobile_png: Option<Vec<u8>>,
+    /// Time spent only in `Screenshotter::capture` (not tar/routes/hash).
+    pub capture_ms: u64,
     pub error: Option<String>,
 }
 
@@ -90,6 +105,7 @@ impl PreviewArtifacts {
             manifest: None,
             desktop_png: None,
             mobile_png: None,
+            capture_ms: 0,
             error: None,
         }
     }
@@ -153,12 +169,14 @@ pub struct Screenshots {
 /// Inputs for the screenshot driver.
 #[derive(Debug, Clone, Copy)]
 pub struct ScreenshotRequest<'a> {
+    pub work_root: &'a Path,
     pub out_dir: &'a Path,
     pub tmp_dir: &'a Path,
     pub home_dir: &'a Path,
     pub run_as_uid: Option<u32>,
     pub run_as_gid: Option<u32>,
     pub timeout: Duration,
+    pub cancel: &'a CancellationToken,
 }
 
 /// Test seam for screenshots. Production uses [`PlaywrightScreenshotter`].
@@ -175,12 +193,13 @@ pub struct PlaywrightScreenshotter;
 impl Screenshotter for PlaywrightScreenshotter {
     async fn capture(&self, request: &ScreenshotRequest<'_>) -> Result<Screenshots, String> {
         std::fs::create_dir_all(request.tmp_dir).map_err(|error| error.to_string())?;
-        let script = request.tmp_dir.join("arena-preview-screenshot.cjs");
-        std::fs::write(&script, SCREENSHOT_SCRIPT).map_err(|error| error.to_string())?;
+        // The driver lives in a root-owned directory outside the agent-writable
+        // /work/tmp; only its PNG outputs use tmp.
+        let script = prepare_screenshot_driver(request.work_root)?;
         let desktop = request.tmp_dir.join("preview-desktop.png");
         let mobile = request.tmp_dir.join("preview-mobile.png");
         for path in [&desktop, &mobile] {
-            let _ = std::fs::remove_file(path);
+            remove_stale_screenshot(path)?;
         }
 
         let argv = vec![
@@ -190,11 +209,17 @@ impl Screenshotter for PlaywrightScreenshotter {
             desktop.to_string_lossy().to_string(),
             mobile.to_string_lossy().to_string(),
         ];
-        let mut extra_env = Vec::new();
-        if let Some(node_path) = playwright_node_path() {
-            extra_env.push(("NODE_PATH".to_string(), node_path));
-        }
-        let outcome = lmhub_sandbox::proc::run_fixed_command(
+        let node_path = playwright_node_path();
+        let require_anchor = playwright_require_anchor(&node_path);
+        let extra_env = vec![
+            ("NODE_PATH".to_string(), node_path),
+            (
+                "PLAYWRIGHT_BROWSERS_PATH".to_string(),
+                playwright_browsers_path(),
+            ),
+            ("ARENA_PLAYWRIGHT_REQUIRE".to_string(), require_anchor),
+        ];
+        let execute = lmhub_sandbox::proc::run_fixed_command(
             &argv,
             request.out_dir,
             request.out_dir,
@@ -206,9 +231,15 @@ impl Screenshotter for PlaywrightScreenshotter {
             request.run_as_uid,
             request.run_as_gid,
             &extra_env,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+            lmhub_sandbox::proc::CommandLimits::worker(),
+        );
+        tokio::pin!(execute);
+        let outcome = tokio::select! {
+            _ = request.cancel.cancelled() => {
+                return Err("screenshot cancelled by worker shutdown".to_string())
+            }
+            result = &mut execute => result.map_err(|error| error.to_string())?,
+        };
 
         if !outcome.success() {
             let stderr = lmhub_sandbox::proc::read_capture_tail(&outcome.stderr_path, 2_000);
@@ -219,8 +250,8 @@ impl Screenshotter for PlaywrightScreenshotter {
             ));
         }
 
-        let desktop_png = read_png(&desktop)?;
-        let mobile_png = read_png(&mobile)?;
+        let desktop_png = read_png_nofollow(&desktop)?;
+        let mobile_png = read_png_nofollow(&mobile)?;
         let _ = std::fs::remove_file(&desktop);
         let _ = std::fs::remove_file(&mobile);
         Ok(Screenshots {
@@ -230,24 +261,248 @@ impl Screenshotter for PlaywrightScreenshotter {
     }
 }
 
-fn playwright_node_path() -> Option<String> {
-    if let Ok(value) = std::env::var("ARENA_PLAYWRIGHT_NODE_PATH") {
-        if !value.trim().is_empty() {
-            return Some(value);
-        }
-    }
-    Path::new(DEFAULT_PLAYWRIGHT_NODE_PATH)
-        .is_dir()
-        .then(|| DEFAULT_PLAYWRIGHT_NODE_PATH.to_string())
+fn playwright_node_path() -> String {
+    std::env::var("ARENA_PLAYWRIGHT_NODE_PATH")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_PLAYWRIGHT_NODE_PATH.to_string())
 }
 
-fn read_png(path: &Path) -> Result<Vec<u8>, String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+fn playwright_browsers_path() -> String {
+    std::env::var("ARENA_PLAYWRIGHT_BROWSERS_PATH")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_PLAYWRIGHT_BROWSERS_PATH.to_string())
+}
+
+fn playwright_require_anchor(node_path: &str) -> String {
+    Path::new(node_path)
+        .parent()
+        .map(|parent| {
+            parent
+                .join("scripts/preview-screenshot.cjs")
+                .to_string_lossy()
+                .to_string()
+        })
+        .unwrap_or_else(|| DEFAULT_PLAYWRIGHT_REQUIRE_ANCHOR.to_string())
+}
+
+/// Install the embedded driver into a root-owned 0755 directory.
+///
+/// Preferred path is `/opt/arena/scripts`; when `/opt/arena` is not writable
+/// (non-root local runs) the fallback is `<work_root>/.arena-root/scripts`.
+/// The file is created with `create_new`/`O_NOFOLLOW`; an existing symlink or a
+/// file not owned by root (or the current user outside root) is refused.
+fn prepare_screenshot_driver(work_root: &Path) -> Result<PathBuf, String> {
+    prepare_screenshot_driver_at(work_root, Path::new(DEFAULT_ARENA_SCRIPTS_DIR))
+}
+
+fn prepare_screenshot_driver_at(work_root: &Path, preferred: &Path) -> Result<PathBuf, String> {
+    let scripts = match ensure_driver_dir(preferred) {
+        Ok(()) => preferred.to_path_buf(),
+        Err(preferred_error) => {
+            let fallback_root = work_root.join(FALLBACK_ARENA_ROOT);
+            ensure_plain_dir(&fallback_root)?;
+            let fallback = fallback_root.join("scripts");
+            ensure_driver_dir(&fallback).map_err(|fallback_error| {
+                format!(
+                    "cannot create screenshot driver dir (preferred: {preferred_error}; fallback: {fallback_error})"
+                )
+            })?;
+            fallback
+        }
+    };
+    let path = scripts.join("preview-screenshot.cjs");
+    write_driver(&path)?;
+    Ok(path)
+}
+
+fn ensure_driver_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        // `/opt/arena` (or the fallback work root) must not be a symlink.
+        if let Ok(metadata) = std::fs::symlink_metadata(parent) {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(format!("{} is not a plain directory", parent.display()));
+            }
+        }
+    }
+    ensure_plain_dir(path)
+}
+
+fn ensure_plain_dir(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(format!("{} is not a plain directory", path.display()));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path)
+                .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+        }
+        Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
+    }
+    set_mode_0755(path)?;
+    Ok(())
+}
+
+fn set_mode_0755(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("cannot chmod {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn write_driver(path: &Path) -> Result<(), String> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(format!(
+                "refusing screenshot driver {}: not a regular file",
+                path.display()
+            ));
+        }
+        if !owner_is_trusted(&metadata) {
+            return Err(format!(
+                "refusing screenshot driver {}: not owned by root/current user",
+                path.display()
+            ));
+        }
+        if read_driver_nofollow(path).as_deref() == Some(SCREENSHOT_SCRIPT.as_bytes()) {
+            set_mode_executable(path)?;
+            return Ok(());
+        }
+        std::fs::remove_file(path)
+            .map_err(|error| format!("cannot replace {}: {error}", path.display()))?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o755).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+    use std::io::Write as _;
+    file.write_all(SCREENSHOT_SCRIPT.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    set_mode_executable(path)?;
+    Ok(())
+}
+
+fn read_driver_nofollow(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return None;
+        }
+        std::fs::File::open(path).ok()?
+    };
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn set_mode_executable(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("cannot chmod {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn owner_is_trusted(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        metadata.uid() == 0 || metadata.uid() == euid
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        true
+    }
+}
+
+fn remove_stale_screenshot(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
+            "refusing screenshot output {}: symlink",
+            path.display()
+        )),
+        Ok(metadata) if !metadata.is_file() => Err(format!(
+            "refusing screenshot output {}: not a regular file",
+            path.display()
+        )),
+        Ok(_) => std::fs::remove_file(path)
+            .map_err(|error| format!("cannot remove {}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
+    }
+}
+
+/// Read a PNG without following a symlink (screenshot output is written by the
+/// agent UID; a link could point at a file the worker should not publish).
+fn read_png_nofollow(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|error| format!("{}: {error}", path.display()))?
+    };
+    #[cfg(not(unix))]
+    let mut file =
+        std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if metadata.len() > MAX_SCREENSHOT_BYTES {
+        return Err(format!("{} is too large", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SCREENSHOT_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if bytes.len() as u64 > MAX_SCREENSHOT_BYTES {
+        return Err(format!("{} is too large", path.display()));
+    }
     if bytes.len() < PNG_MAGIC.len() || !bytes.starts_with(PNG_MAGIC) {
         return Err(format!("{} is not a PNG", path.display()));
     }
     Ok(bytes)
 }
+
+/// Hard cap for one screenshot file.
+pub const MAX_SCREENSHOT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Package the static output, then take screenshots.
 ///
@@ -273,17 +528,31 @@ pub async fn package_preview(
         }
     };
 
-    let screenshots = match screenshotter
+    if context.cancel.is_cancelled() {
+        let _ = std::fs::remove_file(&tar_path);
+        return PreviewArtifacts {
+            status: PreviewStatus::Failed,
+            routes: bundle.routes,
+            error: Some("screenshot cancelled by worker shutdown".into()),
+            ..PreviewArtifacts::not_run()
+        };
+    }
+
+    let capture_started = Instant::now();
+    let screenshots = screenshotter
         .capture(&ScreenshotRequest {
+            work_root: context.work_root,
             out_dir: context.out_dir,
             tmp_dir: context.tmp_dir,
             home_dir: context.home_dir,
             run_as_uid: context.run_as_uid,
             run_as_gid: context.run_as_gid,
             timeout: context.timeout,
+            cancel: &context.cancel,
         })
-        .await
-    {
+        .await;
+    let capture_ms = u64::try_from(capture_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let screenshots = match screenshots {
         Ok(screenshots) => screenshots,
         Err(error) => {
             tracing::warn!(%error, "preview screenshots failed; build stays successful");
@@ -291,6 +560,7 @@ pub async fn package_preview(
             return PreviewArtifacts {
                 status: PreviewStatus::Failed,
                 routes: bundle.routes,
+                capture_ms,
                 error: Some(error),
                 ..PreviewArtifacts::not_run()
             };
@@ -302,7 +572,9 @@ pub async fn package_preview(
         Err(error) => {
             tracing::warn!(%error, "cannot hash the source tree for preview.json");
             let _ = std::fs::remove_file(&tar_path);
-            return PreviewArtifacts::unavailable(error.to_string(), bundle.routes);
+            let mut unavailable = PreviewArtifacts::unavailable(error.to_string(), bundle.routes);
+            unavailable.capture_ms = capture_ms;
+            return unavailable;
         }
     };
 
@@ -332,6 +604,7 @@ pub async fn package_preview(
         manifest: Some(manifest),
         desktop_png: Some(screenshots.desktop),
         mobile_png: Some(screenshots.mobile),
+        capture_ms,
         error: None,
     }
 }
@@ -659,6 +932,8 @@ fn sha256_file(path: &Path) -> Result<String, PreviewPackageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build::{run_build, BuildContext, SandboxBuildRunner};
+    use crate::types::RunSpecTask;
     use std::collections::BTreeMap;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfake-png-body";
@@ -668,6 +943,7 @@ mod tests {
     #[async_trait]
     impl Screenshotter for FakeScreenshots {
         async fn capture(&self, _request: &ScreenshotRequest<'_>) -> Result<Screenshots, String> {
+            tokio::time::sleep(Duration::from_millis(5)).await;
             self.0.clone()
         }
     }
@@ -682,6 +958,7 @@ mod tests {
             install_log: "install\n".into(),
             build_log: "build\n".into(),
             dependency_check: Default::default(),
+            infrastructure_error: None,
         }
     }
 
@@ -689,9 +966,10 @@ mod tests {
         Box::leak(path.into_boxed_path())
     }
 
-    fn context<'a>(workspace: &'a Path, preview: &'a Path, root: &Path) -> PreviewContext<'a> {
+    fn context<'a>(workspace: &'a Path, preview: &'a Path, root: &'a Path) -> PreviewContext<'a> {
         PreviewContext {
             workspace,
+            work_root: root,
             out_dir: leaked(workspace.join("out")),
             preview_dir: preview,
             tmp_dir: leaked(root.join("tmp")),
@@ -704,6 +982,7 @@ mod tests {
             run_as_gid: None,
             timeout: Duration::from_secs(30),
             max_bytes: 1024 * 1024,
+            cancel: CancellationToken::new(),
         }
     }
 
@@ -826,6 +1105,7 @@ mod tests {
         let preview = package_preview(&ctx, &screenshotter, &build(BuildStatus::Success)).await;
         assert_eq!(preview.status, PreviewStatus::Success);
         assert!(preview.available());
+        assert!(preview.capture_ms >= 5);
         assert_eq!(preview.routes, ["/", "/404.html", "/about/"]);
         let manifest = preview.manifest.as_ref().unwrap();
         assert_eq!(manifest.model, "openai/gpt-5.5");
@@ -879,6 +1159,50 @@ mod tests {
         assert!(!preview_dir.join("preview.tar.gz").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn screenshot_driver_lives_outside_tmp_and_refuses_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let preferred = root.path().join("opt-arena-scripts");
+        let driver = prepare_screenshot_driver_at(root.path(), &preferred).unwrap();
+        assert!(
+            driver.starts_with(&preferred),
+            "driver must use the supplied root-owned directory: {}",
+            driver.display()
+        );
+        assert!(!driver.starts_with(root.path().join("tmp")));
+        assert_eq!(
+            std::fs::metadata(&driver).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::read(&driver).unwrap(),
+            SCREENSHOT_SCRIPT.as_bytes()
+        );
+
+        // A symlink at the driver path is refused, never followed.
+        std::fs::remove_file(&driver).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", &driver).unwrap();
+        let error = prepare_screenshot_driver_at(root.path(), &preferred).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_screenshot_output_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.png");
+        std::fs::write(&real, PNG).unwrap();
+        let link = dir.path().join("desktop.png");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let error = read_png_nofollow(&link).unwrap_err();
+        assert!(
+            error.contains("Too many levels") || error.contains("symlink"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn source_hash_tracks_source_not_build_output() {
         let dir = tempfile::tempdir().unwrap();
@@ -893,6 +1217,132 @@ mod tests {
         );
         std::fs::write(dir.path().join("page.tsx"), "x").unwrap();
         assert_ne!(source_tree_sha256(dir.path()).unwrap(), first);
+    }
+
+    /// Opt-in real build + Playwright capture (`ARENA_REAL_PREVIEW=1`). The
+    /// Task 2.3 image smoke test runs this with the baked-in pnpm store,
+    /// Playwright and Chromium.
+    #[tokio::test]
+    async fn real_preview_capture_is_opt_in() {
+        if std::env::var("ARENA_REAL_PREVIEW").ok().as_deref() != Some("1") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(dir.path().join("tmp")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".home")).unwrap();
+        std::fs::create_dir_all(dir.path().join("preview")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".pnpm-store")).unwrap();
+
+        std::fs::write(
+            workspace.join("package.json"),
+            r#"{
+  "name": "arena-real-preview",
+  "private": true,
+  "scripts": { "build": "node build.mjs" },
+  "dependencies": {},
+  "devDependencies": {}
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("build.mjs"),
+            r#"import { mkdirSync, writeFileSync } from "node:fs";
+mkdirSync("out", { recursive: true });
+writeFileSync("out/index.html", "<!doctype html><html><body><main style=\"height:1200px\"><h1>Arena</h1></main></body></html>");
+"#,
+        )
+        .unwrap();
+        // Generate the lockfile outside the worker; install has no deps.
+        let lock = std::process::Command::new("pnpm")
+            .args(["install", "--lockfile-only", "--ignore-scripts"])
+            .current_dir(&workspace)
+            .status()
+            .expect("pnpm is required for ARENA_REAL_PREVIEW=1");
+        assert!(lock.success(), "pnpm lockfile generation failed");
+
+        let task = RunSpecTask {
+            id: "real-preview".into(),
+            version: 1,
+            system_prompt: String::new(),
+            prompt: String::new(),
+            prompt_sha256: String::new(),
+            dependencies: BTreeMap::new(),
+            dev_dependencies: BTreeMap::new(),
+            source_max_bytes: None,
+        };
+        let cancel = CancellationToken::new();
+        let build = run_build(
+            &SandboxBuildRunner,
+            &BuildContext {
+                workspace: workspace.clone(),
+                work_root: dir.path().to_path_buf(),
+                store_dir: dir.path().join(".pnpm-store"),
+                home_dir: dir.path().join(".home"),
+                tmp_dir: dir.path().join("tmp"),
+                run_as_uid: None,
+                run_as_gid: None,
+                timeout: Duration::from_secs(120),
+                cancel: cancel.clone(),
+            },
+            &task,
+        )
+        .await;
+        assert_eq!(
+            build.status,
+            BuildStatus::Success,
+            "install: {}\nbuild: {}",
+            build.install_log,
+            build.build_log
+        );
+
+        let preview = package_preview(
+            &PreviewContext {
+                workspace: &workspace,
+                work_root: dir.path(),
+                out_dir: &workspace.join("out"),
+                preview_dir: &dir.path().join("preview"),
+                tmp_dir: &dir.path().join("tmp"),
+                home_dir: &dir.path().join(".home"),
+                export_run_id: "website_2026-12-01T12-00-00-000Z",
+                provider_id: "mock",
+                model_id: "mock-1",
+                task_id: "real-preview",
+                run_as_uid: None,
+                run_as_gid: None,
+                timeout: Duration::from_secs(120),
+                max_bytes: 1024 * 1024,
+                cancel: cancel.clone(),
+            },
+            &PlaywrightScreenshotter,
+            &build,
+        )
+        .await;
+        assert_eq!(
+            preview.status,
+            PreviewStatus::Success,
+            "{:?}",
+            preview.error
+        );
+        let desktop = preview.desktop_png.expect("desktop screenshot");
+        let mobile = preview.mobile_png.expect("mobile screenshot");
+        assert!(desktop.starts_with(PNG_MAGIC));
+        assert!(mobile.starts_with(PNG_MAGIC));
+        let (desktop_width, desktop_height) = png_dimensions(&desktop);
+        let (mobile_width, mobile_height) = png_dimensions(&mobile);
+        assert_eq!(desktop_width, DESKTOP_VIEWPORT.0);
+        assert!(desktop_height >= DESKTOP_VIEWPORT.1, "{desktop_height}");
+        assert_eq!(mobile_width, MOBILE_VIEWPORT.0);
+        assert!(mobile_height >= MOBILE_VIEWPORT.1, "{mobile_height}");
+    }
+
+    fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
+        assert!(bytes.len() >= 24, "short PNG");
+        let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        (width, height)
     }
 
     #[test]
