@@ -11,8 +11,11 @@
 //! private/build.log
 //! private/install.log
 //! private/dependency-check.json
-//! public/result.json             (Phase 0: the only public file)
-//! preview/                       (Phase 0: empty)
+//! public/result.json
+//! public/preview-desktop.png     (only when the preview is available)
+//! public/preview-mobile.png
+//! preview/preview.tar.gz         (written by preview.rs)
+//! preview/preview.json           (marker; always written last)
 //! ```
 //!
 //! Safety invariants:
@@ -26,7 +29,7 @@
 
 use crate::metrics::{map_result, MetricsError, ResultContext};
 use crate::secrets::{scan_source_tar, scan_text_artifact, SecretScanError};
-use crate::types::{BuildStatus, DependencyCheck, ResultV2, RunSpecFile};
+use crate::types::{ResultV2, RunSpecFile};
 use lmhub_agent::RunOutcome;
 use lmhub_core::stats::StatisticsDocument;
 use lmhub_core::{now_ts, ModelInfo, Role, RunEvent};
@@ -42,8 +45,6 @@ pub const DEFAULT_SOURCE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_PREVIEW_MAX_BYTES: u64 = 200 * 1024 * 1024;
 /// Cap for `build.log` / `install.log`.
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
-/// Phase 0 fixed log line (build/install phases land in Task 1.4).
-pub const PHASE0_LOG: &str = "not run (Phase 0 mock worker)\n";
 
 const EXCLUDED_DIRS: &[&str] = &[
     "node_modules",
@@ -144,6 +145,18 @@ pub struct ExportRequest<'a> {
     pub outcome: &'a RunOutcome,
     pub spec: &'a RunSpecFile,
     pub model: &'a ModelInfo,
+    /// Offline install/build result (terminal even when it failed).
+    pub build: &'a crate::build::BuildArtifacts,
+    /// Static preview + screenshots; `preview.json` is written from its
+    /// manifest after the tar and public result.
+    pub preview: &'a crate::preview::PreviewArtifacts,
+    /// Pipeline start (agent start) and end (screenshot/build end), RFC3339
+    /// UTC millis. `finished_at` is derived from the phase measurements so
+    /// `startedAt + durationMs == finishedAt` holds exactly.
+    pub started_at: &'a str,
+    pub finished_at: &'a str,
+    pub queue_ms: u64,
+    pub screenshot_ms: u64,
 }
 
 /// Paths and documents written by one successful export.
@@ -216,6 +229,8 @@ pub enum PreviewError {
     EnvFile(String),
     #[error("node_modules entry {0:?} is not allowed in a preview")]
     NodeModules(String),
+    #[error("server code {0:?} is not allowed in a preview")]
+    ServerCode(String),
     #[error("symlink/special entry {0:?} is not allowed in a preview")]
     SpecialEntry(String),
     #[error("preview exceeds {max_bytes} bytes (at least {total_bytes})")]
@@ -631,6 +646,60 @@ fn render_safe_relative(path: &Path) -> Result<String, ExportError> {
     Ok(parts.join("/"))
 }
 
+/// Hash the unbuilt source tree with the same exclusions as `source.tar.gz`.
+///
+/// Used by `preview.json.sourceSha256`: the preview is traceable to the source
+/// the agent produced, while build output (`out/`, `.next/`, `node_modules/`)
+/// and env files never contribute.
+pub fn source_tree_sha256(workspace: &Path) -> Result<String, ExportError> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"arena-source-tree-v1\0");
+    for planned in collect_source_files(workspace)? {
+        let Some(data) = read_source_file_nofollow(&planned.absolute)? else {
+            continue;
+        };
+        hasher.update((planned.relative.len() as u64).to_le_bytes());
+        hasher.update(planned.relative.as_bytes());
+        hasher.update((data.len() as u64).to_le_bytes());
+        hasher.update(&data);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Entries that never belong in a public preview: source maps, unbuilt source,
+/// env files and dependency trees.
+pub fn preview_entry_is_private(relative: &str) -> bool {
+    let file_name = relative.rsplit('/').next().unwrap_or(relative);
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".map")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".jsx")
+        || file_name.starts_with(".env")
+        || relative
+            .split('/')
+            .any(|component| component == "node_modules")
+}
+
+/// Server bundles (`.next/server`, middleware, server entry points) are not
+/// static output and must never be served as a preview.
+pub fn preview_entry_is_server_code(relative: &str) -> bool {
+    let lower = relative.to_ascii_lowercase();
+    if lower == "middleware.js" || lower == "server.js" {
+        return true;
+    }
+    let mut components = lower.split('/');
+    if components.next() == Some("_next") && components.next() == Some("server") {
+        return true;
+    }
+    lower.starts_with("server/") && lower.ends_with(".js")
+}
+
+/// Validate a preview-relative path and return its `/`-separated form.
+pub fn validate_preview_relative(path: &Path) -> Result<String, PreviewError> {
+    validate_preview_path(path)
+}
+
 /// Validate a preview archive on disk (gzip or plain tar).
 pub fn validate_preview_tar(
     path: &Path,
@@ -682,6 +751,9 @@ pub fn validate_preview_tar(
             .any(|component| component.as_os_str() == "node_modules")
         {
             return Err(PreviewError::NodeModules(name));
+        }
+        if preview_entry_is_server_code(&name) {
+            return Err(PreviewError::ServerCode(name));
         }
 
         let entry_type = entry.header().entry_type();
@@ -737,12 +809,50 @@ fn validate_preview_path(path: &Path) -> Result<String, PreviewError> {
     Ok(parts.join("/"))
 }
 
+/// Compute the pipeline end from the agent start plus measured phases.
+///
+/// The public contract requires `finishedAt - startedAt == durationMs` with
+/// millisecond precision. Using the wall clock for `finishedAt` would drift
+/// from the per-phase measurements (the agent duration is rounded), so the
+/// worker derives it arithmetically instead.
+pub fn pipeline_finished_at(started_at: &str, total_ms: u64) -> Result<String, ExportError> {
+    let start: jiff::Timestamp = started_at
+        .parse()
+        .map_err(|error| ExportError::InvalidStatistics(format!("startedAt: {error}")))?;
+    let total = i64::try_from(total_ms)
+        .map_err(|_| ExportError::InvalidStatistics("duration overflows i64".into()))?;
+    let finish_ms = start
+        .as_millisecond()
+        .checked_add(total)
+        .ok_or_else(|| ExportError::InvalidStatistics("finishedAt overflows".into()))?;
+    let finish = jiff::Timestamp::from_millisecond(finish_ms)
+        .map_err(|error| ExportError::InvalidStatistics(format!("finishedAt: {error}")))?;
+    const RFC3339_MILLIS: jiff::fmt::temporal::DateTimePrinter =
+        jiff::fmt::temporal::DateTimePrinter::new().precision(Some(3));
+    Ok(RFC3339_MILLIS.timestamp_to_string(&finish))
+}
+
 /// Package every private/public document for a finished agent run.
 ///
 /// The public result is written only after all secret scans pass; a failure
 /// therefore leaves no public result (and no preview output) for an uploader
 /// to pick up by mistake.
 pub fn package_export(request: &ExportRequest<'_>) -> Result<ExportReport, ExportError> {
+    package_export_with_observer(request, |_| {})
+}
+
+/// Internal test seam proving the preview marker is the last file written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageStep {
+    PreviewTar,
+    PublicResult,
+    PreviewMarker,
+}
+
+fn package_export_with_observer(
+    request: &ExportRequest<'_>,
+    mut observe: impl FnMut(PackageStep),
+) -> Result<ExportReport, ExportError> {
     let export_root = request.work_root.join("artifacts").join("export");
     let private_dir = export_root.join("private");
     let public_dir = export_root.join("public");
@@ -755,12 +865,6 @@ pub fn package_export(request: &ExportRequest<'_>) -> Result<ExportReport, Expor
     let statistics_bytes = read_required(&statistics_path)?;
     let stats: StatisticsDocument = serde_json::from_slice(&statistics_bytes)
         .map_err(|e| ExportError::InvalidStatistics(e.to_string()))?;
-    let started_at = stats.started_at.clone();
-    let finished_at = stats
-        .finished_at
-        .as_deref()
-        .ok_or_else(|| ExportError::InvalidStatistics("finishedAt is missing".into()))?;
-    let finished_at = clamp_finished_at(&started_at, finished_at);
 
     let events_path = request.agent_run_dir.join("events.jsonl");
     let events_bytes = read_required(&events_path)?;
@@ -772,7 +876,12 @@ pub fn package_export(request: &ExportRequest<'_>) -> Result<ExportReport, Expor
 
     // Private: source archive + manifest.
     let source_path = private_dir.join("source.tar.gz");
-    let source = write_source_archive(request.workspace, &source_path, DEFAULT_SOURCE_MAX_BYTES)?;
+    let source_max_bytes = request
+        .spec
+        .task
+        .source_max_bytes
+        .unwrap_or(DEFAULT_SOURCE_MAX_BYTES);
+    let source = write_source_archive(request.workspace, &source_path, source_max_bytes)?;
     let produced = produced_by_tool(&events);
     let entries: Vec<ManifestEntry> = source
         .entries
@@ -795,13 +904,13 @@ pub fn package_export(request: &ExportRequest<'_>) -> Result<ExportReport, Expor
     copy_file(&statistics_path, &private_dir.join("statistics.json"))?;
     copy_file(&events_path, &private_dir.join("events.jsonl"))?;
 
-    let build_log = redacted_capped(PHASE0_LOG, DEFAULT_LOG_MAX_BYTES);
-    let install_log = redacted_capped(PHASE0_LOG, DEFAULT_LOG_MAX_BYTES);
+    let build_log = &request.build.build_log;
+    let install_log = &request.build.install_log;
     write_bytes(&private_dir.join("build.log"), build_log.as_bytes())?;
     write_bytes(&private_dir.join("install.log"), install_log.as_bytes())?;
     write_json(
         &private_dir.join("dependency-check.json"),
-        &DependencyCheck::default(),
+        &request.build.dependency_check,
     )?;
 
     let conversation = conversation_file(
@@ -816,11 +925,46 @@ pub fn package_export(request: &ExportRequest<'_>) -> Result<ExportReport, Expor
         conversation_text.as_bytes(),
     )?;
 
+    // ---- preview: validated tar first, manifest marker last ---------------
+    let preview_target = preview_dir.join("preview.tar.gz");
+    let mut preview_ready = request.preview.available();
+    if preview_ready {
+        if let Some(source) = &request.preview.tar_path {
+            if source != &preview_target {
+                copy_file(source, &preview_target)?;
+            }
+            match validate_preview_tar(&preview_target, DEFAULT_PREVIEW_MAX_BYTES) {
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "worker preview tar failed validation; not publishing it");
+                    preview_ready = false;
+                }
+            }
+        } else {
+            preview_ready = false;
+        }
+    }
+    if preview_ready {
+        match (&request.preview.desktop_png, &request.preview.mobile_png) {
+            (Some(desktop), Some(mobile)) => {
+                write_bytes(&public_dir.join("preview-desktop.png"), desktop)?;
+                write_bytes(&public_dir.join("preview-mobile.png"), mobile)?;
+            }
+            _ => preview_ready = false,
+        }
+    }
+    if !preview_ready {
+        let _ = std::fs::remove_file(&preview_target);
+        let _ = std::fs::remove_file(preview_dir.join("preview.json"));
+    } else {
+        observe(PackageStep::PreviewTar);
+    }
+
     // ---- secret scan: nothing public may exist when this fails -----------
     let scans = || -> Result<(), ExportError> {
         scan_source_tar(&source_path)?;
-        scan_text_artifact("build.log", &build_log)?;
-        scan_text_artifact("install.log", &install_log)?;
+        scan_text_artifact("build.log", build_log)?;
+        scan_text_artifact("install.log", install_log)?;
         scan_text_artifact("errors.log", &errors_text)?;
         scan_text_artifact(
             "events.jsonl",
@@ -841,19 +985,19 @@ pub fn package_export(request: &ExportRequest<'_>) -> Result<ExportReport, Expor
         request.model.id.clone(),
         request.spec.task.id.clone(),
     );
-    context.started_at = started_at;
-    context.finished_at = finished_at;
+    context.started_at = request.started_at.to_string();
+    context.finished_at = request.finished_at.to_string();
     context.max_turns = request.spec.limits.max_turns as u64;
-    context.queue_ms = 0;
-    context.install_ms = 0;
-    context.build_ms = 0;
-    context.screenshot_ms = 0;
-    context.build_status = BuildStatus::NotRun;
-    context.build_exit_code = None;
-    context.preview_available = false;
+    context.queue_ms = request.queue_ms;
+    context.install_ms = request.build.install_ms;
+    context.build_ms = request.build.build_ms;
+    context.screenshot_ms = request.screenshot_ms;
+    context.build_status = request.build.status;
+    context.build_exit_code = request.build.build_exit_code;
+    context.preview_available = preview_ready;
     context.errors_log = errors_log;
     context.events = events;
-    context.dependency_check = DependencyCheck::default();
+    context.dependency_check = request.build.dependency_check.clone();
 
     let result = map_result(&stats, &context)?;
     let result_text = pretty_json(&result)?;
@@ -861,7 +1005,27 @@ pub fn package_export(request: &ExportRequest<'_>) -> Result<ExportReport, Expor
         cleanup_failed_export(&private_dir, &public_dir, &preview_dir);
         return Err(error.into());
     }
-    write_bytes(&public_dir.join("result.json"), result_text.as_bytes())?;
+    if let Err(error) = write_bytes(&public_dir.join("result.json"), result_text.as_bytes()) {
+        cleanup_failed_export(&private_dir, &public_dir, &preview_dir);
+        return Err(error);
+    }
+    observe(PackageStep::PublicResult);
+
+    // The preview marker is written LAST: an uploader that sees preview.json
+    // can rely on preview.tar.gz and both public screenshots being present.
+    if preview_ready {
+        let Some(manifest) = &request.preview.manifest else {
+            cleanup_failed_export(&private_dir, &public_dir, &preview_dir);
+            return Err(ExportError::Preview(PreviewError::Invalid(
+                "preview manifest is missing".into(),
+            )));
+        };
+        if let Err(error) = write_json(&preview_dir.join("preview.json"), manifest) {
+            cleanup_failed_export(&private_dir, &public_dir, &preview_dir);
+            return Err(error);
+        }
+        observe(PackageStep::PreviewMarker);
+    }
 
     Ok(ExportReport {
         private_dir,
@@ -870,28 +1034,6 @@ pub fn package_export(request: &ExportRequest<'_>) -> Result<ExportReport, Expor
         manifest,
         result,
     })
-}
-
-/// Never publish an inverted interval. A backwards wall-clock jump clamps the
-/// finish to the start and emits a warning; the agent's own duration is
-/// already clamped to zero, so Phase 0 keeps the arithmetic invariant.
-fn clamp_finished_at(started_at: &str, finished_at: &str) -> String {
-    let Ok(started) = started_at.parse::<jiff::Timestamp>() else {
-        return finished_at.to_string();
-    };
-    let Ok(finished) = finished_at.parse::<jiff::Timestamp>() else {
-        return finished_at.to_string();
-    };
-    if finished < started {
-        tracing::warn!(
-            started_at,
-            finished_at,
-            "worker wall clock moved backwards; clamping finishedAt to startedAt"
-        );
-        started_at.to_string()
-    } else {
-        finished_at.to_string()
-    }
 }
 
 /// Remove a failed export tree so no later uploader can pick up a partial
@@ -1025,12 +1167,6 @@ fn pretty_json<T: Serialize>(value: &T) -> Result<String, ExportError> {
         serde_json::to_string_pretty(value).map_err(|e| ExportError::Json(e.to_string()))?;
     text.push('\n');
     Ok(text)
-}
-
-/// Redact registered secrets, then cap the byte length on a char boundary.
-fn redacted_capped(text: &str, max_bytes: u64) -> String {
-    let scrubbed = lmhub_core::redact::scrub(text);
-    truncate_utf8_bytes(&scrubbed, max_bytes)
 }
 
 fn truncate_utf8_bytes(text: &str, max_bytes: u64) -> String {
@@ -1338,19 +1474,24 @@ mod tests {
     }
 
     #[test]
-    fn backwards_wall_clock_finish_is_clamped_to_start() {
-        assert_eq!(
-            clamp_finished_at("2026-12-01T12:00:01.000Z", "2026-12-01T12:00:00.000Z"),
-            "2026-12-01T12:00:01.000Z"
-        );
-        assert_eq!(
-            clamp_finished_at("2026-12-01T12:00:00.000Z", "2026-12-01T12:00:01.000Z"),
-            "2026-12-01T12:00:01.000Z"
-        );
-        assert_eq!(
-            clamp_finished_at("bad", "2026-12-01T12:00:01.000Z"),
-            "2026-12-01T12:00:01.000Z"
-        );
+    fn preview_validation_rejects_server_bundles() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = dir.path().join("server.tar");
+        write_tar(&server, &[("_next/server/app/page.js", b"server")]);
+        assert!(matches!(
+            validate_preview_tar(&server, DEFAULT_PREVIEW_MAX_BYTES),
+            Err(PreviewError::ServerCode(_))
+        ));
+        let middleware = dir.path().join("middleware.tar");
+        write_tar(&middleware, &[("middleware.js", b"server")]);
+        assert!(matches!(
+            validate_preview_tar(&middleware, DEFAULT_PREVIEW_MAX_BYTES),
+            Err(PreviewError::ServerCode(_))
+        ));
+        // A legitimate `/server/` page route stays allowed.
+        let page = dir.path().join("server-page.tar");
+        write_tar(&page, &[("server/index.html", b"<html></html>")]);
+        validate_preview_tar(&page, DEFAULT_PREVIEW_MAX_BYTES).unwrap();
     }
 
     #[test]
@@ -1386,6 +1527,143 @@ mod tests {
         );
         for bad in ["../x", "/abs", "a/\u{0007}b"] {
             assert!(render_safe_relative(Path::new(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn preview_marker_is_written_after_the_tar_and_public_result() {
+        use crate::build::BuildArtifacts;
+        use crate::preview::PreviewArtifacts;
+        use crate::types::{BuildStatus, DependencyCheck};
+
+        let dir = tempfile::tempdir().unwrap();
+        let work_root = dir.path();
+        let workspace = work_root.join("workspace");
+        let agent_dir = work_root.join("agent");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(workspace.join("package.json"), "{}").unwrap();
+        std::fs::write(
+            agent_dir.join("statistics.json"),
+            serde_json::to_vec(&doc()).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(agent_dir.join("events.jsonl"), b"").unwrap();
+
+        let preview_dir = work_root.join("artifacts/export/preview");
+        std::fs::create_dir_all(&preview_dir).unwrap();
+        let tar = preview_dir.join("preview.tar.gz");
+        write_tar(&tar, &[("index.html", b"<html></html>")]);
+        let manifest = crate::types::PreviewManifest {
+            schema_version: 1,
+            run_id: "website_2026-12-01T12-00-00-000Z".into(),
+            model: "mock/mock-1".into(),
+            task: "website".into(),
+            static_export: true,
+            entry: "index.html".into(),
+            routes: vec!["/".into()],
+            built_at: "2026-12-01T12:00:31.000Z".into(),
+            build: crate::types::PreviewBuild {
+                status: BuildStatus::Success,
+                exit_code: Some(0),
+                build_ms: 11,
+            },
+            source_sha256: "a".repeat(64),
+            preview_sha256: "b".repeat(64),
+            size_bytes: 42,
+        };
+        let preview = PreviewArtifacts {
+            status: crate::types::PreviewStatus::Success,
+            routes: vec!["/".into()],
+            tar_path: Some(tar),
+            manifest: Some(manifest),
+            desktop_png: Some(vec![0x89, b'P', b'N', b'G']),
+            mobile_png: Some(vec![0x89, b'P', b'N', b'G']),
+            error: None,
+        };
+        let build = BuildArtifacts {
+            status: BuildStatus::Success,
+            install_ms: 7,
+            build_ms: 11,
+            install_exit_code: Some(0),
+            build_exit_code: Some(0),
+            install_log: "install".into(),
+            build_log: "build".into(),
+            dependency_check: Default::default(),
+        };
+        let finished = pipeline_finished_at(&doc().started_at, 5 + 7 + 11 + 9).unwrap();
+        let request = ExportRequest {
+            work_root,
+            workspace: &workspace,
+            agent_run_dir: &agent_dir,
+            outcome: &outcome(vec![]),
+            spec: &spec_file(),
+            model: &ModelInfo::bare("mock-1"),
+            build: &build,
+            preview: &preview,
+            started_at: &doc().started_at,
+            finished_at: &finished,
+            queue_ms: 0,
+            screenshot_ms: 9,
+        };
+
+        let mut steps = Vec::new();
+        let report = package_export_with_observer(&request, |step| steps.push(step)).unwrap();
+        assert_eq!(
+            steps,
+            [
+                PackageStep::PreviewTar,
+                PackageStep::PublicResult,
+                PackageStep::PreviewMarker
+            ]
+        );
+        assert!(report.preview_dir.join("preview.json").is_file());
+        assert!(report.public_dir.join("result.json").is_file());
+        assert!(report.result.preview_available);
+        assert_eq!(report.result.dependency_check, DependencyCheck::default());
+    }
+
+    fn spec_file() -> RunSpecFile {
+        RunSpecFile {
+            schema_version: 1,
+            internal_run_id: "internal-run".into(),
+            export_run_id: "website_2026-12-01T12-00-00-000Z".into(),
+            arena_id: "arena".into(),
+            provider_id: "mock".into(),
+            model: serde_json::json!({"id": "mock-1", "name": "Mock One"}),
+            reasoning: "high".into(),
+            task: crate::types::RunSpecTask {
+                id: "website".into(),
+                version: 1,
+                system_prompt: "system".into(),
+                prompt: "prompt".into(),
+                prompt_sha256: "sha".into(),
+                dependencies: Default::default(),
+                dev_dependencies: Default::default(),
+                source_max_bytes: None,
+            },
+            proxy: crate::types::RunSpecProxy {
+                socket: "/run/arena/llm.sock".into(),
+                token: "token".into(),
+            },
+            limits: crate::types::RunSpecLimits {
+                max_turns: 5,
+                max_output_tokens: 1024,
+                max_history_tokens: None,
+                tool_result_max_bytes: 8192,
+                run_deadline_secs: 30,
+                command_timeout_secs: 10,
+            },
+            sandbox: crate::types::RunSpecSandbox {
+                allowed_commands: vec!["node".into()],
+                read_file_max_bytes: 1024,
+                write_file_max_bytes: 1024,
+                walk_max_depth: 4,
+                walk_max_entries: 100,
+            },
+            pricing: None,
+            agent_uid: 1001,
+            agent_gid: 1001,
         }
     }
 

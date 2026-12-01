@@ -409,6 +409,16 @@ pub struct RunSpecTask {
     pub system_prompt: String,
     pub prompt: String,
     pub prompt_sha256: String,
+    /// Exact task pins used by the post-run dependency check. Older specs
+    /// deserialize with empty tables so the worker never guesses a version.
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, String>,
+    #[serde(default)]
+    pub dev_dependencies: BTreeMap<String, String>,
+    /// Optional source cap; the worker uses [`crate::export::DEFAULT_SOURCE_MAX_BYTES`]
+    /// when the spec omits it.
+    #[serde(default)]
+    pub source_max_bytes: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -686,8 +696,12 @@ pub struct PreviewManifest {
     pub routes: Vec<String>,
     pub built_at: String,
     pub build: PreviewBuild,
+    /// SHA-256 over the sorted unbuilt source tree (same exclusions as
+    /// `source.tar.gz`); never build output.
     pub source_sha256: String,
+    /// SHA-256 of `preview.tar.gz`.
     pub preview_sha256: String,
+    /// Compressed `preview.tar.gz` size.
     pub size_bytes: u64,
 }
 
@@ -847,6 +861,38 @@ mod tests {
         let value = serde_json::to_value(usage).unwrap();
         assert!(value.get("cacheReadTokens").is_some());
         assert!(value["cacheReadTokens"].is_null());
+    }
+
+    #[test]
+    fn run_spec_task_dependency_metadata_is_backward_compatible() {
+        let task: RunSpecTask = serde_json::from_value(serde_json::json!({
+            "id": "website",
+            "version": 1,
+            "systemPrompt": "system",
+            "prompt": "prompt",
+            "promptSha256": "sha"
+        }))
+        .unwrap();
+        assert!(task.dependencies.is_empty());
+        assert!(task.dev_dependencies.is_empty());
+        assert_eq!(task.source_max_bytes, None);
+
+        let task: RunSpecTask = serde_json::from_value(serde_json::json!({
+            "id": "website",
+            "version": 1,
+            "systemPrompt": "system",
+            "prompt": "prompt",
+            "promptSha256": "sha",
+            "dependencies": {"next": "16.4.6"},
+            "devDependencies": {"@types/node": "24.19.4"},
+            "sourceMaxBytes": 1024
+        }))
+        .unwrap();
+        assert_eq!(
+            task.dependencies.get("next").map(String::as_str),
+            Some("16.4.6")
+        );
+        assert_eq!(task.source_max_bytes, Some(1024));
     }
 
     #[test]

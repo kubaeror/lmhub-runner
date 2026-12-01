@@ -31,6 +31,23 @@ impl CommandOutcome {
     }
 }
 
+fn is_executable(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                meta.is_file() && meta.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                meta.is_file()
+            }
+        }
+        Err(_) => false,
+    }
+}
+
 /// Resolve `program` against the allowlist and PATH. Returns the absolute
 /// binary path.
 fn resolve_binary(program: &str, allowed: &[String]) -> Result<PathBuf> {
@@ -45,31 +62,49 @@ fn resolve_binary(program: &str, allowed: &[String]) -> Result<PathBuf> {
             allowed
         )));
     }
+    resolve_on_path(program).ok_or_else(|| {
+        // Allowlisted but absent: infrastructure problem, not a policy violation.
+        CoreError::SandboxUnavailable(format!(
+            "allowlisted command {program:?} not found on this machine"
+        ))
+    })
+}
+
+fn resolve_on_path(program: &str) -> Option<PathBuf> {
     let path_var = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
     for dir in path_var.split(':').filter(|d| !d.is_empty()) {
         let candidate = Path::new(dir).join(program);
-        if let Ok(meta) = std::fs::metadata(&candidate) {
-            #[cfg(unix)]
-            let executable = {
-                use std::os::unix::fs::PermissionsExt;
-                meta.is_file() && meta.permissions().mode() & 0o111 != 0
-            };
-            #[cfg(not(unix))]
-            let executable = meta.is_file();
-            if executable {
-                return candidate
-                    .canonicalize()
-                    .map_err(CoreError::Io)
-                    .map_err(|e| {
-                        CoreError::SandboxUnavailable(format!("cannot resolve binary: {e}"))
-                    });
-            }
+        if is_executable(&candidate) {
+            return candidate.canonicalize().ok();
         }
     }
-    // Allowlisted but absent: infrastructure problem, not a policy violation.
-    Err(CoreError::SandboxUnavailable(format!(
-        "allowlisted command {program:?} not found on this machine"
-    )))
+    None
+}
+
+/// Resolve a fixed command (worker build/screenshot) without a model-owned
+/// allowlist. The caller chooses the argv; a bare name is resolved on PATH and
+/// an absolute path is accepted when it is executable.
+fn resolve_fixed_binary(program: &str) -> Result<PathBuf> {
+    if program.is_empty() {
+        return Err(CoreError::Sandbox("argv must not be empty".into()));
+    }
+    let candidate = Path::new(program);
+    if program.contains(['/', '\\']) {
+        if is_executable(candidate) {
+            return candidate
+                .canonicalize()
+                .map_err(CoreError::Io)
+                .map_err(|e| CoreError::SandboxUnavailable(format!("cannot resolve binary: {e}")));
+        }
+        return Err(CoreError::SandboxUnavailable(format!(
+            "fixed command {program:?} is not executable"
+        )));
+    }
+    resolve_on_path(program).ok_or_else(|| {
+        CoreError::SandboxUnavailable(format!(
+            "fixed command {program:?} not found on this machine"
+        ))
+    })
 }
 
 /// Run one allowlisted command inside the workspace.
@@ -97,6 +132,66 @@ pub async fn run_allowlisted(
     run_as_uid: Option<u32>,
     run_as_gid: Option<u32>,
 ) -> Result<CommandOutcome> {
+    run_internal(
+        argv,
+        Some(allowed),
+        jail_root,
+        cwd,
+        tmp_dir,
+        home_dir,
+        timeout,
+        out_id,
+        runtime,
+        run_as_uid,
+        run_as_gid,
+        &[],
+    )
+    .await
+}
+
+/// Run one fixed worker command (offline install/build, screenshots).
+///
+/// Unlike [`run_allowlisted`] there is no model-owned allowlist: the worker
+/// chooses the argv. The same rlimits, seccomp filter, clean environment,
+/// timeout, process-group kill and optional UID/GID drop apply. Extra
+/// environment entries are applied before the fixed `PATH`/`HOME`/`TMPDIR`
+/// values, which always win.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_fixed_command(
+    argv: &[String],
+    jail_root: &Path,
+    cwd: &Path,
+    tmp_dir: &Path,
+    home_dir: &Path,
+    timeout: Duration,
+    out_id: &str,
+    runtime: &crate::runtime::SandboxRuntime,
+    run_as_uid: Option<u32>,
+    run_as_gid: Option<u32>,
+    extra_env: &[(String, String)],
+) -> Result<CommandOutcome> {
+    run_internal(
+        argv, None, jail_root, cwd, tmp_dir, home_dir, timeout, out_id, runtime, run_as_uid,
+        run_as_gid, extra_env,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_internal(
+    argv: &[String],
+    allowed: Option<&[String]>,
+    jail_root: &Path,
+    cwd: &Path,
+    tmp_dir: &Path,
+    home_dir: &Path,
+    timeout: Duration,
+    out_id: &str,
+    runtime: &crate::runtime::SandboxRuntime,
+    run_as_uid: Option<u32>,
+    run_as_gid: Option<u32>,
+    extra_env: &[(String, String)],
+) -> Result<CommandOutcome> {
     let Some(program) = argv.first() else {
         return Err(CoreError::Sandbox("argv must not be empty".into()));
     };
@@ -107,7 +202,10 @@ pub async fn run_allowlisted(
             cwd
         )));
     }
-    let resolved = resolve_binary(program, allowed)?;
+    let resolved = match allowed {
+        Some(allowed) => resolve_binary(program, allowed)?,
+        None => resolve_fixed_binary(program)?,
+    };
 
     std::fs::create_dir_all(tmp_dir)?;
     std::fs::create_dir_all(home_dir)?;
@@ -194,9 +292,16 @@ pub async fn run_allowlisted(
     } else {
         cmd.args(&argv[1..]);
     }
-    cmd.current_dir(cwd)
-        .env_clear()
-        .env("PATH", &child_path)
+    cmd.current_dir(cwd).env_clear();
+    for (key, value) in extra_env {
+        // Fixed sandbox values below always win; a caller can never move the
+        // child's HOME/TMPDIR/PATH outside the worker layout.
+        if matches!(key.as_str(), "PATH" | "HOME" | "TMPDIR" | "LANG" | "LC_ALL") {
+            continue;
+        }
+        cmd.env(key, value);
+    }
+    cmd.env("PATH", &child_path)
         .env("HOME", home_dir)
         .env("TMPDIR", tmp_dir)
         .env("LANG", "C.UTF-8")
@@ -691,6 +796,40 @@ mod tests {
             );
             assert!(envs.contains("HOME") || envs.contains("PATH"), "{envs}");
         }
+    }
+
+    #[tokio::test]
+    async fn fixed_command_applies_extra_env_but_never_overrides_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let out = run_fixed_command(
+            &[
+                "node".to_string(),
+                "-e".to_string(),
+                "console.log(process.env.ARENA_BUILD_FLAG); console.log(process.env.HOME)"
+                    .to_string(),
+            ],
+            tmp.path(),
+            tmp.path(),
+            &tmp.path().join("t"),
+            &home,
+            Duration::from_secs(30),
+            "x2b",
+            &SandboxRuntime::Legacy,
+            None,
+            None,
+            &[
+                ("ARENA_BUILD_FLAG".into(), "1".into()),
+                ("HOME".into(), "/etc".into()),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        let text = read_capture_tail(&out.stdout_path, 2_000);
+        assert!(text.contains('1'), "{text}");
+        assert!(text.contains(&home.to_string_lossy().to_string()), "{text}");
+        assert!(!text.contains("/etc"), "{text}");
     }
 
     #[tokio::test]

@@ -3,19 +3,24 @@
 //! These tests use the real worker pipeline against a temporary `/work` root.
 //! They never touch the network, Docker or a database.
 
+use lmhub_arena::build::{BuildCommandResult, BuildContext, BuildError, BuildRunner};
 use lmhub_arena::export::{
     validate_preview_tar, write_source_archive, ArtifactManifest, ConversationFile, ExportError,
     PreviewError, DEFAULT_SOURCE_MAX_BYTES,
 };
+use lmhub_arena::preview::{ScreenshotRequest, Screenshots, Screenshotter};
 use lmhub_arena::secrets::scan_source_tar;
 use lmhub_arena::types::{
     RunSpecFile, RunSpecLimits, RunSpecProxy, RunSpecSandbox, RunSpecTask, RUN_SPEC_SCHEMA_VERSION,
 };
-use lmhub_arena::worker::run_worker_with_root;
+use lmhub_arena::worker::{run_worker_with_root_and_runners, WorkerRunners};
 use lmhub_core::{Capabilities, ModelInfo};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 fn mock_spec(task_prompt: &str) -> RunSpecFile {
     let model = ModelInfo {
@@ -47,6 +52,21 @@ fn mock_spec(task_prompt: &str) -> RunSpecFile {
             system_prompt: "You are a precise static-site engineer.".into(),
             prompt: task_prompt.into(),
             prompt_sha256: "fixture-sha".into(),
+            dependencies: BTreeMap::from([
+                ("next".into(), "16.4.6".into()),
+                ("react".into(), "19.3.1".into()),
+                ("react-dom".into(), "19.3.1".into()),
+                ("typescript".into(), "5.9.3".into()),
+                ("tailwindcss".into(), "4.3.5".into()),
+                ("@tailwindcss/postcss".into(), "4.3.5".into()),
+                ("postcss".into(), "8.5.34".into()),
+            ]),
+            dev_dependencies: BTreeMap::from([
+                ("@types/node".into(), "24.19.4".into()),
+                ("@types/react".into(), "19.3.3".into()),
+                ("@types/react-dom".into(), "19.3.0".into()),
+            ]),
+            source_max_bytes: None,
         },
         proxy: RunSpecProxy {
             socket: "/run/arena/llm.sock".into(),
@@ -94,6 +114,58 @@ fn write_spec(root: &Path, spec: &RunSpecFile) -> PathBuf {
     path
 }
 
+const TEST_PNG: &[u8] = b"\x89PNG\r\n\x1a\narena-test";
+
+struct TestBuild;
+
+fn command_ok(duration_ms: u64) -> BuildCommandResult {
+    BuildCommandResult {
+        exit_code: Some(0),
+        timed_out: false,
+        duration_ms,
+        stdout: b"ok\n".to_vec(),
+        stderr: Vec::new(),
+    }
+}
+
+#[async_trait::async_trait]
+impl BuildRunner for TestBuild {
+    async fn install(&self, _ctx: &BuildContext) -> Result<BuildCommandResult, BuildError> {
+        Ok(command_ok(7))
+    }
+
+    async fn build(&self, ctx: &BuildContext) -> Result<BuildCommandResult, BuildError> {
+        let out = ctx.workspace.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("index.html"), "<html>test</html>").unwrap();
+        Ok(command_ok(11))
+    }
+}
+
+struct TestScreenshots;
+
+#[async_trait::async_trait]
+impl Screenshotter for TestScreenshots {
+    async fn capture(&self, _request: &ScreenshotRequest<'_>) -> Result<Screenshots, String> {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        Ok(Screenshots {
+            desktop: TEST_PNG.to_vec(),
+            mobile: TEST_PNG.to_vec(),
+        })
+    }
+}
+
+fn test_runners() -> WorkerRunners {
+    WorkerRunners {
+        build: Arc::new(TestBuild),
+        screenshots: Arc::new(TestScreenshots),
+    }
+}
+
+async fn run_worker(spec_path: &Path, root: &Path) -> Result<(), lmhub_arena::worker::WorkerError> {
+    run_worker_with_root_and_runners(spec_path, root, test_runners()).await
+}
+
 fn read_tar_paths(path: &Path) -> Vec<String> {
     let file = std::fs::File::open(path).unwrap();
     let decoder = flate2::read::GzDecoder::new(file);
@@ -118,7 +190,7 @@ async fn mock_worker_writes_the_exact_private_public_preview_layout() {
     let spec = mock_spec("Create the static site exactly from the task prompt.");
     let spec_path = write_spec(root.path(), &spec);
 
-    run_worker_with_root(&spec_path, root.path()).await.unwrap();
+    run_worker(&spec_path, root.path()).await.unwrap();
     assert!(!spec_path.exists(), "the worker must unlink its spec");
 
     let artifacts = root.path().join("artifacts");
@@ -143,10 +215,22 @@ async fn mock_worker_writes_the_exact_private_public_preview_layout() {
     .collect();
     assert_eq!(dir_names(&private), private_expected);
 
-    // Public Phase 0 contains exactly the result; source/logs/conversation
-    // must never appear there.
-    assert_eq!(dir_names(&public), ["result.json".to_string()].into());
-    assert!(dir_names(&preview).is_empty(), "Phase 0 preview is empty");
+    // Public contains the result plus the two display screenshots; source,
+    // logs and the conversation must never appear there.
+    assert_eq!(
+        dir_names(&public),
+        ["preview-desktop.png", "preview-mobile.png", "result.json"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    );
+    assert_eq!(
+        dir_names(&preview),
+        ["preview.json", "preview.tar.gz"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    );
 
     // Private statistics/events are byte-for-byte copies.
     assert_eq!(
@@ -157,14 +241,11 @@ async fn mock_worker_writes_the_exact_private_public_preview_layout() {
         std::fs::read(private.join("events.jsonl")).unwrap(),
         std::fs::read(artifacts.join("agent/events.jsonl")).unwrap()
     );
-    assert_eq!(
-        std::fs::read_to_string(private.join("build.log")).unwrap(),
-        "not run (Phase 0 mock worker)\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(private.join("install.log")).unwrap(),
-        "not run (Phase 0 mock worker)\n"
-    );
+    for log in ["build.log", "install.log"] {
+        let text = std::fs::read_to_string(private.join(log)).unwrap();
+        assert!(text.contains("--- stdout ---"), "{log}: {text}");
+        assert!(text.contains("ok"), "{log}: {text}");
+    }
     let dependency: Value =
         serde_json::from_slice(&std::fs::read(private.join("dependency-check.json")).unwrap())
             .unwrap();
@@ -232,8 +313,6 @@ async fn mock_worker_writes_the_exact_private_public_preview_layout() {
     }
 
     // Public result: derived, versioned, no private material.
-    let public_files = dir_names(&public);
-    assert_eq!(public_files.len(), 1);
     let result_text = std::fs::read_to_string(public.join("result.json")).unwrap();
     assert!(!result_text.contains("app/page.tsx"));
     assert!(!result_text.contains("package.json"));
@@ -243,9 +322,12 @@ async fn mock_worker_writes_the_exact_private_public_preview_layout() {
     assert_eq!(result["scenario"], "website");
     assert_eq!(result["status"], "completed");
     assert_eq!(result["agentStatus"], "completed");
-    assert_eq!(result["buildStatus"], "not_run");
-    assert_eq!(result["success"], false);
-    assert_eq!(result["previewAvailable"], false);
+    assert_eq!(result["buildStatus"], "success");
+    assert_eq!(result["success"], true);
+    assert_eq!(result["previewAvailable"], true);
+    assert_eq!(result["phases"]["installMs"], 7);
+    assert_eq!(result["phases"]["buildMs"], 11);
+    assert!(result["phases"]["screenshotMs"].as_u64().unwrap() >= 5);
     assert_eq!(result["model"], "mock-1");
     assert!(
         result["costUsd"].is_number(),
@@ -253,17 +335,38 @@ async fn mock_worker_writes_the_exact_private_public_preview_layout() {
     );
     assert_eq!(result["phases"]["queueMs"], 0);
 
-    // Phase 0: finishedAt is the agent end so arithmetic holds exactly.
+    // The public interval includes install/build/screenshot, not just the
+    // agent loop.
     let stats: Value =
         serde_json::from_slice(&std::fs::read(artifacts.join("agent/statistics.json")).unwrap())
             .unwrap();
-    assert_eq!(result["finishedAt"], stats["finishedAt"]);
+    assert_eq!(result["startedAt"], stats["startedAt"]);
+    assert_ne!(result["finishedAt"], stats["finishedAt"]);
+    assert_eq!(
+        result["durationMs"],
+        result["phases"]["agentMs"].as_u64().unwrap()
+            + result["phases"]["installMs"].as_u64().unwrap()
+            + result["phases"]["buildMs"].as_u64().unwrap()
+            + result["phases"]["screenshotMs"].as_u64().unwrap()
+    );
     let started: jiff::Timestamp = result["startedAt"].as_str().unwrap().parse().unwrap();
     let finished: jiff::Timestamp = result["finishedAt"].as_str().unwrap().parse().unwrap();
     assert_eq!(
         finished.as_millisecond() - started.as_millisecond(),
         result["durationMs"].as_u64().unwrap() as i64
     );
+
+    let preview_manifest: Value =
+        serde_json::from_slice(&std::fs::read(preview.join("preview.json")).unwrap()).unwrap();
+    assert_eq!(preview_manifest["schemaVersion"], 1);
+    assert_eq!(preview_manifest["runId"], spec.export_run_id);
+    assert_eq!(preview_manifest["model"], "mock/mock-1");
+    assert_eq!(preview_manifest["entry"], "index.html");
+    assert_eq!(preview_manifest["staticExport"], true);
+    assert_eq!(preview_manifest["routes"], json!(["/"]));
+    assert_eq!(preview_manifest["build"]["status"], "success");
+    assert!(preview_manifest["previewSha256"].as_str().unwrap().len() == 64);
+    assert!(preview_manifest["sourceSha256"].as_str().unwrap().len() == 64);
 
     // Artifacts are worker-private.
     #[cfg(unix)]
@@ -285,7 +388,7 @@ async fn worker_waits_for_a_delayed_spec() {
         std::fs::write(&writer_path, bytes).unwrap();
     });
 
-    run_worker_with_root(&spec_path, root.path()).await.unwrap();
+    run_worker(&spec_path, root.path()).await.unwrap();
     assert!(
         !spec_path.exists(),
         "the worker must unlink the spec before the agent sees it"
@@ -316,7 +419,7 @@ async fn worker_parses_a_two_chunk_delayed_spec() {
         file.flush().unwrap();
     });
 
-    run_worker_with_root(&spec_path, root.path()).await.unwrap();
+    run_worker(&spec_path, root.path()).await.unwrap();
     assert!(!spec_path.exists(), "the complete spec must be unlinked");
     assert!(root
         .path()
@@ -417,9 +520,7 @@ async fn planted_registered_secret_fails_the_export_and_leaves_no_public_result(
     let spec = mock_spec(&format!("Use the value {SECRET} while building the site."));
     let spec_path = write_spec(root.path(), &spec);
 
-    let err = run_worker_with_root(&spec_path, root.path())
-        .await
-        .unwrap_err();
+    let err = run_worker(&spec_path, root.path()).await.unwrap_err();
     let message = err.to_string();
     assert!(message.contains("secret"), "{message}");
     assert!(
@@ -1520,7 +1621,7 @@ async fn run_worker_with_root_does_not_sweep_sibling_uid_children_when_root() {
 
     let root = tempfile::tempdir().unwrap();
     let spec_path = write_spec(root.path(), &mock_spec("Sibling isolation test."));
-    run_worker_with_root(&spec_path, root.path()).await.unwrap();
+    run_worker(&spec_path, root.path()).await.unwrap();
 
     let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
     let zombie = status

@@ -17,7 +17,12 @@
 //!   only when the worker itself runs as root;
 //! - a SIGTERM/INT cancels the agent token so terminal artifacts still land.
 
-use crate::export::{create_private_dir, package_export, ExportError, ExportRequest};
+use crate::build::{run_build, BuildContext, BuildRunner, SandboxBuildRunner, PNPM_STORE_DIR};
+use crate::export::{
+    create_private_dir, package_export, pipeline_finished_at, ExportError, ExportRequest,
+    DEFAULT_PREVIEW_MAX_BYTES,
+};
+use crate::preview::{package_preview, PlaywrightScreenshotter, PreviewContext, Screenshotter};
 use crate::remote_provider::RemoteProvider;
 use crate::types::{RunSpecError, RunSpecFile};
 use lmhub_agent::{execute, RunSpec};
@@ -94,21 +99,59 @@ pub async fn run_worker(spec_path: &Path) -> Result<(), WorkerError> {
     if euid != 0 {
         return Err(WorkerError::RequiresRoot { euid });
     }
-    run_worker_inner(spec_path, Path::new(DEFAULT_WORK_ROOT), true).await
+    run_worker_inner(
+        spec_path,
+        Path::new(DEFAULT_WORK_ROOT),
+        true,
+        WorkerRunners::production(),
+    )
+    .await
 }
 
-/// Run the worker against an explicit root. This is the **test/tooling**
-/// entrypoint: it bypasses both the production root requirement and the
-/// production-only agent process sweep, so root CI tests cannot kill sibling
-/// tests' UID-1001 children.
+/// Build and screenshot seams. Production uses the sandbox runner and
+/// Playwright; worker tests inject fakes so no network/pnpm/Chromium is needed.
+pub struct WorkerRunners {
+    pub build: Arc<dyn BuildRunner>,
+    pub screenshots: Arc<dyn Screenshotter>,
+}
+
+impl WorkerRunners {
+    pub fn production() -> Self {
+        Self {
+            build: Arc::new(SandboxBuildRunner),
+            screenshots: Arc::new(PlaywrightScreenshotter),
+        }
+    }
+}
+
+impl Default for WorkerRunners {
+    fn default() -> Self {
+        Self::production()
+    }
+}
+
+/// Run the worker against an explicit root with production runners. This is
+/// the **test/tooling** entrypoint: it bypasses both the production root
+/// requirement and the production-only agent process sweep, so root CI tests
+/// cannot kill sibling tests' UID-1001 children.
 pub async fn run_worker_with_root(spec_path: &Path, work_root: &Path) -> Result<(), WorkerError> {
-    run_worker_inner(spec_path, work_root, false).await
+    run_worker_with_root_and_runners(spec_path, work_root, WorkerRunners::production()).await
+}
+
+/// Test entrypoint with explicit build/screenshot runners.
+pub async fn run_worker_with_root_and_runners(
+    spec_path: &Path,
+    work_root: &Path,
+    runners: WorkerRunners,
+) -> Result<(), WorkerError> {
+    run_worker_inner(spec_path, work_root, false, runners).await
 }
 
 async fn run_worker_inner(
     spec_path: &Path,
     work_root: &Path,
     sweep_agent_processes: bool,
+    runners: WorkerRunners,
 ) -> Result<(), WorkerError> {
     let spec = read_spec_when_ready(spec_path, SPEC_WAIT_TIMEOUT).await?;
     // Defense in depth: the run token is not a provider/S3/DB secret, but if
@@ -150,6 +193,7 @@ async fn run_worker_inner(
     ensure_contained(&work_root, &layout.workspace)?;
     ensure_contained(&work_root, &layout.home_dir)?;
     ensure_contained(&work_root, &layout.tmp_dir)?;
+    ensure_contained(&work_root, &layout.store_dir)?;
     ensure_contained(&work_root, &layout.export_root)?;
 
     let (run_as_uid, run_as_gid) = agent_identity(&spec);
@@ -160,6 +204,9 @@ async fn run_worker_inner(
         chown_tree(&layout.workspace, run_as_uid, run_as_gid);
         chown_tree(&layout.home_dir, run_as_uid, run_as_gid);
         chown_tree(&layout.tmp_dir, run_as_uid, run_as_gid);
+        // The shared store is large and pre-seeded by the image; only make
+        // sure its root is writable by the agent, never walk every package.
+        chown_path(&layout.store_dir, run_as_uid, run_as_gid);
     }
 
     let sandbox = SandboxConfig {
@@ -226,6 +273,59 @@ async fn run_worker_inner(
         chown_tree(&layout.workspace, run_as_uid, run_as_gid);
     }
 
+    // Clean process state before build/screenshot. A failed install/build is a
+    // benchmark result, so `run_build` always returns terminal artifacts.
+    let command_timeout = Duration::from_secs(spec.limits.command_timeout_secs.max(1));
+    let build_context = BuildContext {
+        workspace: layout.workspace.clone(),
+        work_root: work_root.clone(),
+        store_dir: layout.store_dir.clone(),
+        home_dir: layout.home_dir.clone(),
+        tmp_dir: layout.tmp_dir.clone(),
+        run_as_uid,
+        run_as_gid,
+        timeout: command_timeout,
+    };
+    let build = run_build(runners.build.as_ref(), &build_context, &spec.task).await;
+
+    let out_dir = layout.workspace.join("out");
+    let preview_dir = layout.export_root.join("preview");
+    let screenshot_started = Instant::now();
+    let preview = package_preview(
+        &PreviewContext {
+            workspace: &layout.workspace,
+            out_dir: &out_dir,
+            preview_dir: &preview_dir,
+            tmp_dir: &layout.tmp_dir,
+            home_dir: &layout.home_dir,
+            export_run_id: &spec.export_run_id,
+            provider_id: &spec.provider_id,
+            model_id: &model.id,
+            task_id: &spec.task.id,
+            run_as_uid,
+            run_as_gid,
+            timeout: command_timeout,
+            max_bytes: DEFAULT_PREVIEW_MAX_BYTES,
+        },
+        runners.screenshots.as_ref(),
+        &build,
+    )
+    .await;
+    let screenshot_ms = if preview.status == crate::types::PreviewStatus::NotRun {
+        0
+    } else {
+        u64::try_from(screenshot_started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    };
+
+    let agent_ms = outcome.stats.duration_ms.unwrap_or(0);
+    let finished_at = pipeline_finished_at(
+        &outcome.stats.started_at,
+        agent_ms
+            .saturating_add(build.install_ms)
+            .saturating_add(build.build_ms)
+            .saturating_add(screenshot_ms),
+    )?;
+
     let report = package_export(&ExportRequest {
         work_root: &work_root,
         workspace: &layout.workspace,
@@ -233,6 +333,12 @@ async fn run_worker_inner(
         outcome: &outcome,
         spec: &spec,
         model: &model,
+        build: &build,
+        preview: &preview,
+        started_at: &outcome.stats.started_at,
+        finished_at: &finished_at,
+        queue_ms: 0,
+        screenshot_ms,
     })?;
     tracing::info!(
         run_id = %spec.internal_run_id,
@@ -249,6 +355,7 @@ struct WorkerLayout {
     workspace: PathBuf,
     home_dir: PathBuf,
     tmp_dir: PathBuf,
+    store_dir: PathBuf,
     export_root: PathBuf,
 }
 
@@ -269,6 +376,10 @@ fn prepare_layout(work_root: &Path) -> Result<WorkerLayout, WorkerError> {
     let tmp_dir = work_root.join("tmp");
     create_dir(&home_dir)?;
     create_dir(&tmp_dir)?;
+    // The image/volume seeds this shared store ahead of time (Task 2.3);
+    // creating it here keeps a local run honest and makes the path explicit.
+    let store_dir = work_root.join(PNPM_STORE_DIR);
+    create_dir(&store_dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -278,6 +389,8 @@ fn prepare_layout(work_root: &Path) -> Result<WorkerLayout, WorkerError> {
         for dir in [&home_dir, &tmp_dir] {
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
+        // The shared store is written by the agent during install/build.
+        let _ = std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o775));
     }
 
     Ok(WorkerLayout {
@@ -285,6 +398,7 @@ fn prepare_layout(work_root: &Path) -> Result<WorkerLayout, WorkerError> {
         workspace,
         home_dir,
         tmp_dir,
+        store_dir,
         export_root,
     })
 }
@@ -438,6 +552,18 @@ fn agent_identity(spec: &RunSpecFile) -> (Option<u32>, Option<u32>) {
         (None, None)
     }
 }
+
+#[cfg(unix)]
+fn chown_path(path: &Path, uid: Option<u32>, gid: Option<u32>) {
+    use std::os::unix::fs::chown;
+    if uid.is_none() && gid.is_none() {
+        return;
+    }
+    let _ = chown(path, uid, gid);
+}
+
+#[cfg(not(unix))]
+fn chown_path(_path: &Path, _uid: Option<u32>, _gid: Option<u32>) {}
 
 #[cfg(unix)]
 fn chown_tree(root: &Path, uid: Option<u32>, gid: Option<u32>) {
@@ -943,6 +1069,9 @@ mod tests {
                 system_prompt: "system".into(),
                 prompt: "task".into(),
                 prompt_sha256: "sha".into(),
+                dependencies: Default::default(),
+                dev_dependencies: Default::default(),
+                source_max_bytes: None,
             },
             proxy: RunSpecProxy {
                 socket: "/run/arena/llm.sock".into(),

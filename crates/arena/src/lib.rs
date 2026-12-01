@@ -7,6 +7,7 @@
 //! orchestration. Batch 4 adds the Unix-socket LLM proxy and the worker-side
 //! remote provider. Later batches add the HTTP API and export reconciliation.
 
+pub mod build;
 pub mod cli;
 pub mod config;
 pub mod db;
@@ -14,6 +15,7 @@ pub mod docker;
 pub mod export;
 pub mod llm_proxy;
 pub mod metrics;
+pub mod preview;
 pub mod queue;
 pub mod remote_provider;
 pub mod s3;
