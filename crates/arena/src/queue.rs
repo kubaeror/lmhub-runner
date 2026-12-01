@@ -68,6 +68,17 @@ pub struct RecoveredArtifacts {
     pub from_volume: bool,
 }
 
+/// One artifact error encountered while processing a run. Transient errors
+/// leave the container/volume for the next pass; permanent validation errors
+/// (`UnsafeArchive`, `ArchiveTooLarge`, `EntryTooLarge`) quarantine the copy by
+/// removing it and marking an active run failed with `export_invalid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactIssue {
+    pub run_id: String,
+    pub message: String,
+    pub permanent: bool,
+}
+
 /// Outcome of a startup recovery pass.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RecoveryReport {
@@ -77,6 +88,8 @@ pub struct RecoveryReport {
     pub recovered: Vec<RecoveredArtifacts>,
     /// Runs where neither a container nor a volume had artifacts.
     pub failed: Vec<String>,
+    /// Per-run artifact errors that did not abort the whole pass.
+    pub errors: Vec<ArtifactIssue>,
     pub removed_containers: Vec<String>,
     pub removed_volumes: Vec<String>,
 }
@@ -85,6 +98,7 @@ pub struct RecoveryReport {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReconcileReport {
     pub recovered: Vec<RecoveredArtifacts>,
+    pub errors: Vec<ArtifactIssue>,
     pub removed_containers: Vec<String>,
     pub removed_volumes: Vec<String>,
 }
@@ -92,6 +106,7 @@ pub struct ReconcileReport {
 impl ReconcileReport {
     fn merge_into(self, report: &mut RecoveryReport) {
         report.recovered.extend(self.recovered);
+        report.errors.extend(self.errors);
         report.removed_containers.extend(self.removed_containers);
         report.removed_volumes.extend(self.removed_volumes);
         report.removed_containers.sort();
@@ -286,23 +301,37 @@ pub async fn recover(
             report.adopted.push(running.handle.clone());
 
             // Duplicate stopped containers for the same run still hold
-            // artifacts; recover them before cleaning up.
+            // artifacts; recover them before cleaning up. A bad duplicate must
+            // not abort recovery of the adopted running container.
             for container in run_containers.iter().filter(|container| !container.running) {
-                recover_container_artifacts(
+                match download_container_artifacts(
                     docker,
                     &container.handle,
-                    &run,
+                    Some(&run),
                     export_root,
-                    &mut report,
                 )
-                .await?;
+                .await
+                {
+                    Ok(Some(path)) => report.recovered.push(recovered(&run, path, false)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        let permanent = permanent_artifact_error(&error);
+                        record_issue(&mut report, &run.id, &error.to_string(), permanent);
+                        if !permanent {
+                            continue;
+                        }
+                    }
+                }
                 remove_container(docker, &container.handle, &mut report).await?;
             }
             continue;
         }
 
         if run.status == RunStatus::Starting {
-            if let Some(container) = run_containers.first() {
+            if let Some(container) = run_containers
+                .iter()
+                .find(|container| container_started(container))
+            {
                 let volume = container
                     .handle
                     .volume_name
@@ -321,29 +350,51 @@ pub async fn recover(
         }
 
         let mut recovered_any = false;
+        let mut artifact_failure: Option<(bool, String)> = None;
         for container in &run_containers {
-            if let Some(path) =
-                download_container_artifacts(docker, &container.handle, Some(&run), export_root)
-                    .await?
+            match download_container_artifacts(docker, &container.handle, Some(&run), export_root)
+                .await
             {
-                report.recovered.push(recovered(&run, path, false));
-                recovered_any = true;
-                break;
-            }
-        }
-        if !recovered_any {
-            for volume in &run_volumes {
-                if let Some(path) =
-                    download_volume_artifacts(docker, volume, Some(&run), export_root).await?
-                {
-                    report.recovered.push(recovered(&run, path, true));
+                Ok(Some(path)) => {
+                    report.recovered.push(recovered(&run, path, false));
                     recovered_any = true;
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    artifact_failure = Some((permanent_artifact_error(&error), error.to_string()));
                     break;
                 }
             }
         }
+        if !recovered_any && artifact_failure.is_none() {
+            for volume in &run_volumes {
+                match download_volume_artifacts(docker, volume, Some(&run), export_root).await {
+                    Ok(Some(path)) => {
+                        report.recovered.push(recovered(&run, path, true));
+                        recovered_any = true;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        artifact_failure =
+                            Some((permanent_artifact_error(&error), error.to_string()));
+                        break;
+                    }
+                }
+            }
+        }
 
-        if !recovered_any {
+        if let Some((permanent, message)) = artifact_failure {
+            record_issue(&mut report, &run.id, &message, permanent);
+            if !permanent {
+                // Keep the container/volume for the next recovery pass.
+                continue;
+            }
+            // Permanent validation failure: quarantine/remove instead of
+            // retrying a corrupt or oversized archive forever.
+            mark_failed_best_effort(repo, run_id, "export_invalid", &message).await;
+        } else if !recovered_any {
             let result = repo
                 .mark_failed(
                     run_id,
@@ -358,10 +409,20 @@ pub async fn recover(
                 Err(DbError::InvalidTransition { .. }) => {}
                 Err(error) => return Err(error.into()),
             }
+        } else if run.status == RunStatus::Starting
+            && run_containers
+                .iter()
+                .all(|container| !container_started(container))
+        {
+            // Only a volume yielded artifacts and no container ever started.
+            // Promote so Batch 5 can terminalize the run.
+            if let Some(volume) = run_volumes.first() {
+                repo.mark_running_recovered(run_id, &volume.name).await?;
+            }
         }
 
-        // Now that the artifacts are local (or provably absent), remove every
-        // container and volume for this run.
+        // Now that the artifacts are local (or provably absent/corrupt), remove
+        // every container and volume for this run.
         for container in &run_containers {
             remove_container(docker, &container.handle, &mut report).await?;
         }
@@ -390,6 +451,12 @@ async fn reconcile_inner(
     docker: &DockerRuntime,
     export_root: &Path,
 ) -> Result<ReconcileReport, QueueError> {
+    if let Err(error) = docker.cleanup_helper_containers().await {
+        tracing::warn!(
+            error = %error,
+            "could not clean up leftover volume recovery helpers"
+        );
+    }
     let containers = docker.list_labeled_containers().await?;
     let volumes = docker.list_labeled_volumes().await?;
     let mut report = ReconcileReport::default();
@@ -403,15 +470,28 @@ async fn reconcile_inner(
                     docker.stop(&container.handle, RECOVERY_STOP_GRACE).await,
                 )?;
             }
-            if let Some(path) =
-                download_container_artifacts(docker, &container.handle, None, export_root).await?
-            {
-                report.recovered.push(RecoveredArtifacts {
+            let mut transient = false;
+            match download_container_artifacts(docker, &container.handle, None, export_root).await {
+                Ok(Some(path)) => report.recovered.push(RecoveredArtifacts {
                     run_id: container.handle.run_id.clone(),
                     arena_id: container.handle.arena_id.clone(),
                     path,
                     from_volume: false,
-                });
+                }),
+                Ok(None) => {}
+                Err(error) => {
+                    let permanent = permanent_artifact_error(&error);
+                    record_issue(
+                        &mut report,
+                        &container.handle.run_id,
+                        &error.to_string(),
+                        permanent,
+                    );
+                    transient = !permanent;
+                }
+            }
+            if transient {
+                continue;
             }
             remove_container(docker, &container.handle, &mut report).await?;
             continue;
@@ -427,13 +507,22 @@ async fn reconcile_inner(
         if container.running {
             ignore_missing_container(docker.stop(&container.handle, RECOVERY_STOP_GRACE).await)?;
         }
+        let mut transient = false;
         if !persisted {
-            if let Some(path) =
-                download_container_artifacts(docker, &container.handle, Some(&run), export_root)
-                    .await?
+            match download_container_artifacts(docker, &container.handle, Some(&run), export_root)
+                .await
             {
-                report.recovered.push(recovered(&run, path, false));
+                Ok(Some(path)) => report.recovered.push(recovered(&run, path, false)),
+                Ok(None) => {}
+                Err(error) => {
+                    let permanent = permanent_artifact_error(&error);
+                    record_issue(&mut report, &run.id, &error.to_string(), permanent);
+                    transient = !permanent;
+                }
             }
+        }
+        if transient {
+            continue;
         }
         remove_container(docker, &container.handle, &mut report).await?;
     }
@@ -461,11 +550,10 @@ async fn reconcile_inner(
             .recovered
             .iter()
             .any(|artifacts| artifacts.run_id == volume.run_id);
+        let mut transient = false;
         if !already_recovered {
-            if let Some(path) =
-                download_volume_artifacts(docker, &volume, run.as_ref(), export_root).await?
-            {
-                match &run {
+            match download_volume_artifacts(docker, &volume, run.as_ref(), export_root).await {
+                Ok(Some(path)) => match &run {
                     Some(run) => report.recovered.push(recovered(run, path, true)),
                     None => report.recovered.push(RecoveredArtifacts {
                         run_id: volume.run_id.clone(),
@@ -473,8 +561,17 @@ async fn reconcile_inner(
                         path,
                         from_volume: true,
                     }),
+                },
+                Ok(None) => {}
+                Err(error) => {
+                    let permanent = permanent_artifact_error(&error);
+                    record_issue(&mut report, &volume.run_id, &error.to_string(), permanent);
+                    transient = !permanent;
                 }
             }
+        }
+        if transient {
+            continue;
         }
         remove_volume(docker, &volume, &mut report).await?;
     }
@@ -532,24 +629,57 @@ pub async fn cancel_run(
         }
     }
 
+    let volume = run
+        .volume_name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .map(|name| LabeledVolume {
+            name: name.to_string(),
+            run_id: run.id.clone(),
+            arena_id: run.arena_id.clone(),
+        });
+
     let mut exported = None;
+    let mut container_archive_missing = handle.is_none();
     if let Some(handle) = &handle {
         let dest = export_recovery_path(export_root, &run.id, "cancel");
         match docker.download_export(handle, &dest).await {
             Ok(path) => exported = Some(path),
-            Err(DockerError::ArchiveNotFound(_)) => {}
+            Err(DockerError::ArchiveNotFound(_)) => container_archive_missing = true,
             Err(error) => {
                 // Keep the container/volume: the artifacts are still the only
                 // copy. The DB is already cancelled; reconciliation retries.
                 return Err(error.into());
             }
         }
+    }
+
+    if exported.is_none() && container_archive_missing {
+        if let Some(volume) = &volume {
+            if docker.volume_exists(&volume.name).await? {
+                let dest = export_recovery_path(export_root, &run.id, "cancel-volume");
+                // A surviving labeled volume is the only copy left; only
+                // remove it after this helper download succeeds.
+                match docker.download_export_from_volume(volume, &dest).await {
+                    Ok(path) => exported = Some(path),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+    }
+
+    if let Some(handle) = &handle {
         if let Err(error) = docker.remove(handle).await {
             tracing::warn!(
                 run_id = %run_id,
                 error = %error,
                 "container/volume cleanup failed after cancel; reconciliation will remove them"
             );
+        }
+    }
+    if exported.is_some() {
+        if let Some(volume) = &volume {
+            docker.remove_volume(&volume.name).await?;
         }
     }
 
@@ -595,6 +725,34 @@ fn run_is_active(status: RunStatus) -> bool {
     )
 }
 
+fn container_started(container: &LabeledContainer) -> bool {
+    container.running
+        || matches!(
+            container.state.as_str(),
+            "exited" | "paused" | "restarting" | "dead" | "removing" | "stopping" | "stopped"
+        )
+}
+
+/// Permanent archive validation failures must not be retried forever. Docker
+/// daemon/IO/config failures are transient and leave the resource in place for
+/// the next recovery pass.
+fn permanent_artifact_error(error: &DockerError) -> bool {
+    matches!(
+        error,
+        DockerError::UnsafeArchive(_)
+            | DockerError::ArchiveTooLarge(_)
+            | DockerError::EntryTooLarge { .. }
+    )
+}
+
+fn record_issue(report: &mut impl ReportIssues, run_id: &str, message: &str, permanent: bool) {
+    report.issue(ArtifactIssue {
+        run_id: run_id.to_string(),
+        message: message.to_string(),
+        permanent,
+    });
+}
+
 fn recovered(run: &Run, path: PathBuf, from_volume: bool) -> RecoveredArtifacts {
     RecoveredArtifacts {
         run_id: run.id.clone(),
@@ -604,32 +762,18 @@ fn recovered(run: &Run, path: PathBuf, from_volume: bool) -> RecoveredArtifacts 
     }
 }
 
-async fn recover_container_artifacts(
-    docker: &DockerRuntime,
-    handle: &ContainerHandle,
-    run: &Run,
-    export_root: &Path,
-    report: &mut RecoveryReport,
-) -> Result<(), QueueError> {
-    if let Some(path) = download_container_artifacts(docker, handle, Some(run), export_root).await?
-    {
-        report.recovered.push(recovered(run, path, false));
-    }
-    Ok(())
-}
-
 async fn download_container_artifacts(
     docker: &DockerRuntime,
     handle: &ContainerHandle,
     run: Option<&Run>,
     export_root: &Path,
-) -> Result<Option<PathBuf>, QueueError> {
+) -> Result<Option<PathBuf>, DockerError> {
     let run_id = run.map(|run| run.id.as_str()).unwrap_or(&handle.run_id);
     let dest = export_recovery_path(export_root, run_id, "container");
     match docker.download_export(handle, &dest).await {
         Ok(path) => Ok(Some(path)),
         Err(DockerError::ArchiveNotFound(_)) => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error),
     }
 }
 
@@ -638,13 +782,13 @@ async fn download_volume_artifacts(
     volume: &LabeledVolume,
     run: Option<&Run>,
     export_root: &Path,
-) -> Result<Option<PathBuf>, QueueError> {
+) -> Result<Option<PathBuf>, DockerError> {
     let run_id = run.map(|run| run.id.as_str()).unwrap_or(&volume.run_id);
     let dest = export_recovery_path(export_root, run_id, "volume");
     match docker.download_export_from_volume(volume, &dest).await {
         Ok(path) => Ok(Some(path)),
         Err(DockerError::ArchiveNotFound(_)) => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error),
     }
 }
 
@@ -685,6 +829,22 @@ fn ignore_missing_container(
         Ok(_) => Ok(()),
         Err(DockerError::ContainerNotFound(_)) => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+trait ReportIssues {
+    fn issue(&mut self, issue: ArtifactIssue);
+}
+
+impl ReportIssues for RecoveryReport {
+    fn issue(&mut self, issue: ArtifactIssue) {
+        self.errors.push(issue);
+    }
+}
+
+impl ReportIssues for ReconcileReport {
+    fn issue(&mut self, issue: ArtifactIssue) {
+        self.errors.push(issue);
     }
 }
 

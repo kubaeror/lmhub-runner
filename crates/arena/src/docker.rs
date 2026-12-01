@@ -601,6 +601,43 @@ impl DockerRuntime {
             .collect())
     }
 
+    /// Helper containers left behind by an interrupted volume recovery.
+    pub async fn list_helper_containers(&self) -> Result<Vec<String>, DockerError> {
+        let mut filters = HashMap::new();
+        filters.insert(
+            "label".to_string(),
+            vec!["lmhub.arena.helper=true".to_string()],
+        );
+        let options = ListContainersOptionsBuilder::new()
+            .all(true)
+            .filters(&filters)
+            .build();
+        let containers = self.docker.list_containers(Some(options)).await?;
+        Ok(containers
+            .into_iter()
+            .filter_map(|container| {
+                container
+                    .names
+                    .and_then(|names| names.into_iter().next())
+                    .map(|name| name.trim_start_matches('/').to_string())
+            })
+            .collect())
+    }
+
+    /// Remove any helper containers left by a crashed volume recovery.
+    pub async fn cleanup_helper_containers(&self) -> Result<Vec<String>, DockerError> {
+        let helpers = self.list_helper_containers().await?;
+        for name in &helpers {
+            let options = RemoveContainerOptionsBuilder::new().force(true).build();
+            match self.docker.remove_container(name, Some(options)).await {
+                Ok(()) => {}
+                Err(error) if is_not_found(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(helpers)
+    }
+
     /// Every labeled per-run volume, including volumes whose container is gone.
     pub async fn list_labeled_volumes(&self) -> Result<Vec<LabeledVolume>, DockerError> {
         let mut filters = HashMap::new();
@@ -673,7 +710,9 @@ impl DockerRuntime {
             host_config: Some(HostConfig {
                 network_mode: Some("none".into()),
                 readonly_rootfs: Some(true),
-                auto_remove: Some(false),
+                // Belt and braces: the helper is explicitly removed after the
+                // download, but auto-remove prevents a crash from leaking it.
+                auto_remove: Some(true),
                 memory: Some(256 * 1024 * 1024),
                 pids_limit: Some(64),
                 cap_drop: Some(vec!["ALL".into()]),
@@ -789,7 +828,13 @@ impl DockerRuntime {
         .await
         .map_err(|error| DockerError::Io(std::io::Error::other(error)))?;
         let _ = tokio::fs::remove_file(&tar_path).await;
-        result?;
+        if let Err(error) = result {
+            // A partially extracted or rejected archive is quarantined by
+            // removing the local directory; the caller decides whether to
+            // remove the container/volume or retry a transient failure.
+            let _ = tokio::fs::remove_dir_all(dest).await;
+            return Err(error);
+        }
         Ok(dest.to_path_buf())
     }
 }

@@ -597,6 +597,38 @@ impl ArenaRepository {
         Ok(Some(run))
     }
 
+    /// Promote a `starting` run whose artifacts were recovered from a volume
+    /// after its container was already gone. No live container exists, so the
+    /// container id stays NULL; `started_at` is still recorded so Batch 5 can
+    /// terminalize the run.
+    pub async fn mark_running_recovered(
+        &self,
+        run_id: Uuid,
+        volume_name: &str,
+    ) -> Result<Run, DbError> {
+        if volume_name.trim().is_empty() {
+            return Err(DbError::InvalidInput(
+                "recovered volume name must not be empty".into(),
+            ));
+        }
+        let row: Option<DbRun> = sqlx::query_as(update_runs_returning!(
+            "UPDATE runs SET status = 'running', \
+                 started_at = COALESCE(started_at, now()), volume_name = $2 \
+             WHERE id = $1 AND status = 'starting'"
+        ))
+        .bind(run_id)
+        .bind(volume_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => row.into_contract(),
+            None => {
+                let from = self.current_run_status(run_id).await?;
+                Err(invalid_transition("run", run_id, from, "running"))
+            }
+        }
+    }
+
     /// `starting -> running`, recording the container identity.
     pub async fn mark_running(
         &self,
@@ -753,25 +785,8 @@ impl ArenaRepository {
         // Lock order is run rows first, then the arena row. `mark_finished`,
         // `mark_failed`, `cancel_run`, `claim_run` and `retry_run` all follow
         // the same order, so a concurrent cancel cannot deadlock with them.
-        sqlx::query(
-            "UPDATE runs SET status = 'cancelled', \
-                 agent_status = COALESCE(agent_status, 'cancelled'), \
-                 build_status = COALESCE(build_status, 'not_run'), \
-                 preview_status = COALESCE(preview_status, 'not_run'), finished_at = $2 \
-             WHERE arena_id = $1 AND status IN ('queued', 'starting', 'running')",
-        )
-        .bind(arena_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE run_tokens SET revoked_at = $2 \
-             WHERE revoked_at IS NULL AND run_id IN (SELECT id FROM runs WHERE arena_id = $1)",
-        )
-        .bind(arena_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+        cancel_active_runs_tx(&mut tx, arena_id, now).await?;
+        revoke_arena_tokens_tx(&mut tx, arena_id, now).await?;
         let updated = sqlx::query(
             "UPDATE arenas SET status = 'cancelled', finished_at = $2 \
              WHERE id = $1 AND status IN ('queued', 'running')",
@@ -791,6 +806,13 @@ impl ArenaRepository {
             };
             return Err(invalid_transition("arena", arena_id, status, "cancelled"));
         }
+        // A concurrent retry can insert a queued attempt between the first run
+        // update and the arena update. The arena row is now locked, so a second
+        // pass closes that window; any retry that was already committed before
+        // this transaction got the arena lock is cancelled here, and any retry
+        // that waits for the lock will see `cancelled` and reopen explicitly.
+        cancel_active_runs_tx(&mut tx, arena_id, now).await?;
+        revoke_arena_tokens_tx(&mut tx, arena_id, now).await?;
         tx.commit().await?;
         self.get_arena(arena_id).await
     }
@@ -1389,6 +1411,41 @@ async fn run_status_tx(
         .fetch_optional(&mut **tx)
         .await?;
     status.ok_or(DbError::RunNotFound(run_id))
+}
+
+async fn cancel_active_runs_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    arena_id: Uuid,
+    at: OffsetDateTime,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "UPDATE runs SET status = 'cancelled', \
+             agent_status = COALESCE(agent_status, 'cancelled'), \
+             build_status = COALESCE(build_status, 'not_run'), \
+             preview_status = COALESCE(preview_status, 'not_run'), finished_at = $2 \
+         WHERE arena_id = $1 AND status IN ('queued', 'starting', 'running')",
+    )
+    .bind(arena_id)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn revoke_arena_tokens_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    arena_id: Uuid,
+    at: OffsetDateTime,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "UPDATE run_tokens SET revoked_at = $2 \
+         WHERE revoked_at IS NULL AND run_id IN (SELECT id FROM runs WHERE arena_id = $1)",
+    )
+    .bind(arena_id)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 async fn revoke_tokens_tx(
