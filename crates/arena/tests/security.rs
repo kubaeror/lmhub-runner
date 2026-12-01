@@ -696,8 +696,8 @@ async fn agent_commands_can_write_configured_home_and_tmpdir_when_root() {
 mod llm_proxy_tests {
     use super::*;
     use lmhub_arena::llm_proxy::{
-        serve_uds, AuthorizeError, AuthorizedRun, ErrorEnvelope, ProxyState, RunAuthorizer,
-        LLM_ROUTE, MAX_REQUEST_TOKENS, SOCKET_MODE,
+        serve_uds_with_group, AuthorizeError, AuthorizedRun, ErrorEnvelope, ProxyError, ProxyState,
+        RunAuthorizer, LLM_ROUTE, MAX_REQUEST_TOKENS, SOCKET_MODE,
     };
     use lmhub_arena::remote_provider::RemoteProvider;
     use lmhub_arena::types::{ExportState, Run, RunStatus};
@@ -705,7 +705,7 @@ mod llm_proxy_tests {
         ChatRequest, ChatResponse, CoreError, Provider, ProviderCaps, ReasoningLevel, StopReason,
         ToolCallRequest, Usage,
     };
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -722,14 +722,15 @@ mod llm_proxy_tests {
         }
     }
 
-    async fn spawn_proxy_at(
+    async fn spawn_proxy_with_group_at(
         dir: tempfile::TempDir,
         socket: PathBuf,
         state: ProxyState,
+        group: Option<String>,
     ) -> ProxyHarness {
         let server_path = socket.clone();
         let server = tokio::spawn(async move {
-            if let Err(error) = serve_uds(&server_path, state).await {
+            if let Err(error) = serve_uds_with_group(&server_path, state, group.as_deref()).await {
                 panic!("llm proxy failed to start: {error}");
             }
         });
@@ -751,10 +752,47 @@ mod llm_proxy_tests {
         panic!("llm proxy socket {socket:?} did not become ready");
     }
 
+    async fn spawn_proxy_at(
+        dir: tempfile::TempDir,
+        socket: PathBuf,
+        state: ProxyState,
+    ) -> ProxyHarness {
+        spawn_proxy_with_group_at(dir, socket, state, None).await
+    }
+
     async fn spawn_proxy(state: ProxyState) -> ProxyHarness {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("llm.sock");
         spawn_proxy_at(dir, socket, state).await
+    }
+
+    async fn spawn_proxy_with_group(state: ProxyState, group: &str) -> ProxyHarness {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("llm.sock");
+        spawn_proxy_with_group_at(dir, socket, state, Some(group.to_string())).await
+    }
+
+    fn current_group_name() -> Option<String> {
+        // SAFETY: `getgrgid` returns a process-static entry; the name is copied
+        // immediately and no other thread in these tests mutates the group DB.
+        let entry = unsafe { libc::getgrgid(libc::getegid()) };
+        if entry.is_null() {
+            return None;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).gr_name) };
+        name.to_str().ok().map(str::to_string)
+    }
+
+    fn group_gid(name: &str) -> Option<u32> {
+        let name = std::ffi::CString::new(name).ok()?;
+        // SAFETY: `getgrnam` returns a process-static entry; only the gid is
+        // copied and no test mutates the group database.
+        let entry = unsafe { libc::getgrnam(name.as_ptr()) };
+        if entry.is_null() {
+            None
+        } else {
+            Some(unsafe { (*entry).gr_gid })
+        }
     }
 
     fn test_run() -> Run {
@@ -765,6 +803,7 @@ mod llm_proxy_tests {
             provider_id: "fake".into(),
             model_id: "model-1".into(),
             reasoning: "high".into(),
+            max_output_tokens: 1024,
             repetition: 1,
             attempt: 1,
             status: RunStatus::Running,
@@ -886,6 +925,50 @@ mod llm_proxy_tests {
         }
     }
 
+    #[derive(Default)]
+    struct ConcurrencyProvider {
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ConcurrencyProvider {
+        fn id(&self) -> &str {
+            "fake"
+        }
+        fn display_name(&self) -> &str {
+            "Concurrency"
+        }
+        fn provider_type(&self) -> &str {
+            "test"
+        }
+        fn api_key_env(&self) -> &str {
+            "FAKE_API_KEY"
+        }
+        fn caps(&self) -> ProviderCaps {
+            ProviderCaps::default()
+        }
+        async fn list_models_api(&self) -> lmhub_core::Result<Option<Vec<String>>> {
+            Ok(None)
+        }
+        async fn chat(&self, _request: &ChatRequest) -> lmhub_core::Result<ChatResponse> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(ChatResponse {
+                text: "bounded".into(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                usage: Usage::default(),
+                stop_reason: StopReason::EndTurn,
+                raw_assistant_message: None,
+                warnings: Vec::new(),
+                duration_ms: 1,
+            })
+        }
+    }
+
     fn proxy_state(
         token: &str,
         budget_remaining: Option<f64>,
@@ -898,6 +981,7 @@ mod llm_proxy_tests {
             model_id: "model-1".into(),
             reasoning: "high".into(),
             arena_id: "5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d".into(),
+            max_output_tokens: 1024,
             budget_remaining,
             run: test_run(),
         };
@@ -962,12 +1046,14 @@ mod llm_proxy_tests {
             error_envelope(post_request(&client, None, &request()).await).await;
         assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
         assert_eq!(envelope.error.code, "unauthorized");
+        assert!(!envelope.error.request_id.is_empty());
 
         let (status, envelope) =
             error_envelope(post_request(&client, Some("wrong-token"), &request()).await).await;
         assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
         assert_eq!(envelope.error.code, "unauthorized");
         assert!(!envelope.error.message.contains("wrong-token"));
+        assert!(!envelope.error.request_id.is_empty());
     }
 
     #[tokio::test]
@@ -993,6 +1079,25 @@ mod llm_proxy_tests {
     }
 
     #[tokio::test]
+    async fn proxy_enforces_the_run_output_cap() {
+        let harness = spawn_proxy(proxy_state("good-token", None, TestProvider::success())).await;
+        let client = client(&harness.socket);
+
+        let mut at_cap = request();
+        at_cap.max_tokens = 1024;
+        let response = post_request(&client, Some("good-token"), &at_cap).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let mut over_cap = request();
+        over_cap.max_tokens = 1025;
+        let (status, envelope) =
+            error_envelope(post_request(&client, Some("good-token"), &over_cap).await).await;
+        assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(envelope.error.code, "max_tokens_exceeded");
+        assert!(envelope.error.message.contains("1024"));
+    }
+
+    #[tokio::test]
     async fn proxy_rejects_unsafe_max_tokens() {
         let harness = spawn_proxy(proxy_state("good-token", None, TestProvider::success())).await;
         let client = client(&harness.socket);
@@ -1014,6 +1119,7 @@ mod llm_proxy_tests {
             model_id: "model-1".into(),
             reasoning: "high".into(),
             arena_id: "5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d".into(),
+            max_output_tokens: 1024,
             budget_remaining: None,
             run: test_run(),
         };
@@ -1100,6 +1206,49 @@ mod llm_proxy_tests {
     }
 
     #[tokio::test]
+    async fn per_provider_semaphore_bounds_concurrency() {
+        let provider = Arc::new(ConcurrencyProvider::default());
+        let providers: std::collections::HashMap<String, Arc<dyn Provider>> =
+            std::collections::HashMap::from([(
+                "fake".to_string(),
+                provider.clone() as Arc<dyn Provider>,
+            )]);
+        let authorized = AuthorizedRun {
+            provider_id: "fake".into(),
+            model_id: "model-1".into(),
+            reasoning: "high".into(),
+            arena_id: "5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d".into(),
+            max_output_tokens: 1024,
+            budget_remaining: None,
+            run: test_run(),
+        };
+        let state = ProxyState::new(
+            providers,
+            Arc::new(FakeAuthorizer {
+                token: "good-token".into(),
+                authorized,
+            }),
+        )
+        .with_provider_concurrency("fake", 1);
+        let harness = spawn_proxy(state).await;
+        let client = client(&harness.socket);
+
+        let first_request = request();
+        let second_request = request();
+        let (first, second) = tokio::join!(
+            post_request(&client, Some("good-token"), &first_request),
+            post_request(&client, Some("good-token"), &second_request),
+        );
+        assert_eq!(first.status(), reqwest::StatusCode::OK);
+        assert_eq!(second.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            provider.max_active.load(Ordering::SeqCst),
+            1,
+            "a provider configured with one slot must never run two calls concurrently"
+        );
+    }
+
+    #[tokio::test]
     async fn proxy_enforces_the_body_limit_before_provider_calls() {
         let provider = TestProvider::success();
         let state = proxy_state("good-token", None, provider.clone()).with_max_body_bytes(64);
@@ -1137,6 +1286,142 @@ mod llm_proxy_tests {
         assert_eq!(metadata.permissions().mode() & 0o777, SOCKET_MODE);
         let response = post_request(&client(&harness.socket), Some("good-token"), &request()).await;
         assert_eq!(response.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_a_non_json_content_type() {
+        let harness = spawn_proxy(proxy_state("good-token", None, TestProvider::success())).await;
+        let response = client(&harness.socket)
+            .post(format!("http://localhost{LLM_ROUTE}"))
+            .bearer_auth("good-token")
+            .header(reqwest::header::CONTENT_TYPE, "text/plain")
+            .body(serde_json::to_vec(&request()).unwrap())
+            .send()
+            .await
+            .unwrap();
+        let (status, envelope) = error_envelope(response).await;
+        assert_eq!(status, reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(envelope.error.code, "unsupported_media_type");
+        assert!(!envelope.error.request_id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn proxy_refuses_a_non_socket_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llm.sock");
+        std::fs::write(&path, b"not a socket").unwrap();
+        let error = serve_uds_with_group(
+            &path,
+            proxy_state("good-token", None, TestProvider::success()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, ProxyError::NotASocket { .. }), "{error}");
+        assert!(path.is_file(), "a regular file must never be unlinked");
+    }
+
+    #[tokio::test]
+    async fn proxy_refuses_a_live_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llm.sock");
+        let live = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let error = serve_uds_with_group(
+            &path,
+            proxy_state("good-token", None, TestProvider::success()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, ProxyError::AlreadyListening { .. }),
+            "{error}"
+        );
+        assert!(path.exists(), "a live socket must never be unlinked");
+        drop(live);
+    }
+
+    #[tokio::test]
+    async fn proxy_refuses_a_socket_probe_permission_error() {
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping socket-permission test as root");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llm.sock");
+        let stale = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(stale);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let error = serve_uds_with_group(
+            &path,
+            proxy_state("good-token", None, TestProvider::success()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, ProxyError::SocketProbe { .. }), "{error}");
+        assert!(
+            path.exists(),
+            "a socket we cannot probe must not be unlinked"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_fails_when_the_socket_group_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llm.sock");
+        let group = format!("lmhub-missing-group-{}", std::process::id());
+        let error = serve_uds_with_group(
+            &path,
+            proxy_state("good-token", None, TestProvider::success()),
+            Some(&group),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, ProxyError::SocketGroupMissing { .. }),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_verifies_the_configured_socket_group() {
+        let Some(group) = current_group_name() else {
+            eprintln!("skipping socket-group test: current gid has no group name");
+            return;
+        };
+        let expected_gid = unsafe { libc::getegid() };
+        let harness = spawn_proxy_with_group(
+            proxy_state("good-token", None, TestProvider::success()),
+            &group,
+        )
+        .await;
+        let metadata = std::fs::metadata(&harness.socket).unwrap();
+        assert_eq!(metadata.gid(), expected_gid);
+        let response = post_request(&client(&harness.socket), Some("good-token"), &request()).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn proxy_accepts_the_arena_llm_group_when_present() {
+        let Some(expected_gid) = group_gid(lmhub_arena::llm_proxy::SOCKET_GROUP) else {
+            eprintln!(
+                "skipping arena-llm group test: group {:?} is absent",
+                lmhub_arena::llm_proxy::SOCKET_GROUP
+            );
+            return;
+        };
+        if expected_gid != unsafe { libc::getegid() } {
+            eprintln!("skipping arena-llm group test: current user is not in that group");
+            return;
+        }
+        let harness = spawn_proxy_with_group(
+            proxy_state("good-token", None, TestProvider::success()),
+            lmhub_arena::llm_proxy::SOCKET_GROUP,
+        )
+        .await;
+        let metadata = std::fs::metadata(&harness.socket).unwrap();
+        assert_eq!(metadata.gid(), expected_gid);
     }
 
     #[tokio::test]

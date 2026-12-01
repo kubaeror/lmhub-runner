@@ -107,7 +107,10 @@ impl Provider for RemoteProvider {
     }
 
     fn provider_type(&self) -> &str {
-        "arena-proxy"
+        // Keep the underlying provider identity from the spec; the transport
+        // is the arena proxy, but downstream logs/metrics expect `openai`,
+        // `anthropic`, etc.
+        &self.provider_id
     }
 
     fn api_key_env(&self) -> &str {

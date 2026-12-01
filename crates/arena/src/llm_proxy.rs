@@ -12,7 +12,7 @@
 //! 1. bearer token is resolved to a run through [`RunAuthorizer`];
 //! 2. the body is read under the 8 MiB cap and parsed as [`ChatRequest`];
 //! 3. model/reasoning/max-token checks run against the run row;
-//! 4. the arena budget guard and the per-run token bucket run;
+//! 4. the persisted-cost arena budget guard and the per-run token bucket run;
 //! 5. the per-provider semaphore is acquired and the real adapter is called.
 //!
 //! The provider future is awaited directly (not spawned), so a client
@@ -35,7 +35,7 @@ use http_body_util::BodyExt as _;
 #[cfg(unix)]
 use hyper::body::Incoming;
 #[cfg(unix)]
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 #[cfg(unix)]
 use hyper_util::service::TowerToHyperService;
 use lmhub_core::{ChatRequest, ChatResponse, CoreError, Provider, ReasoningLevel};
@@ -60,8 +60,9 @@ pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_PROVIDER_CONCURRENCY: usize = 2;
 /// Default per-run request rate.
 pub const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 60;
-/// Fail-safe output cap. The worker's run limits are normally much smaller;
-/// this rejects a compromised/buggy worker asking for an unbounded completion.
+/// Global defense ceiling. The run's `max_output_tokens` is the authoritative
+/// per-request cap; this only stops a corrupt/compromised run row from asking
+/// for an unbounded completion.
 pub const MAX_REQUEST_TOKENS: u32 = 200_000;
 /// Socket permissions from the plan: backend group may read/write, nothing else.
 pub const SOCKET_MODE: u32 = 0o660;
@@ -69,6 +70,13 @@ pub const SOCKET_MODE: u32 = 0o660;
 pub const SOCKET_GROUP: &str = "arena-llm";
 /// Request correlation header echoed on every response.
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
+/// Maximum concurrent HTTP connections accepted on the Unix socket.
+pub const MAX_CONNECTIONS: usize = 128;
+/// Bound on waiting for a provider concurrency slot. A provider that is
+/// saturated for longer fails the turn instead of queueing forever.
+pub const SEMAPHORE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bound on reading request headers from a connected group member.
+pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long idle per-run rate/cancel state is retained.
 const RUN_STATE_RETENTION: Duration = Duration::from_secs(10 * 60);
 /// Upper bound on remembered run states before a pruning pass.
@@ -83,8 +91,16 @@ pub struct AuthorizedRun {
     pub run: Run,
     pub provider_id: String,
     pub model_id: String,
+    /// Effective level persisted by `create_arena` (already clamped to the
+    /// model's declared levels). The proxy requires an exact match.
     pub reasoning: String,
     pub arena_id: String,
+    /// Per-run completion cap. `ChatRequest.max_tokens` above this is rejected.
+    pub max_output_tokens: u32,
+    /// Persisted-cost budget guard, **not** a live spend cap: it is
+    /// `maxCostUsd - SUM(runs.cost_usd)` over rows that already have a recorded
+    /// cost. In-flight and unpriced runs contribute zero until their terminal
+    /// write. Live accounting and arena cancellation remain Task 4.2.
     /// `None` means the arena has no budget or it cannot be computed without
     /// inventing a cost. A number `<= 0` blocks the call.
     pub budget_remaining: Option<f64>,
@@ -108,6 +124,10 @@ pub trait RunAuthorizer: Send + Sync {
 }
 
 /// Database-backed [`RunAuthorizer`] used by the production backend.
+///
+/// The budget it reports is a **persisted-cost guard**, not a live spend cap:
+/// only `runs.cost_usd` values already written are subtracted from
+/// `maxCostUsd`. Task 4.2 owns live accounting.
 pub struct RepositoryAuthorizer {
     repo: Arc<ArenaRepository>,
 }
@@ -154,8 +174,8 @@ impl RunAuthorizer for RepositoryAuthorizer {
                     tracing::warn!(error = %error, "arena runs lookup for the llm proxy failed");
                     AuthorizeError::Unavailable("arena runs lookup failed".into())
                 })?;
-                // Only persisted costs are known here. Task 4.2 adds live
-                // spend accounting; until then the guard becomes stricter as
+                // Persisted-cost guard only. Task 4.2 adds live spend
+                // accounting; until then the guard becomes stricter as
                 // finished runs record their cost and never fabricates a value
                 // for a run whose price is unknown.
                 let spent: f64 = runs
@@ -173,6 +193,7 @@ impl RunAuthorizer for RepositoryAuthorizer {
             model_id: run.model_id.clone(),
             reasoning: run.reasoning.clone(),
             arena_id: run.arena_id.clone(),
+            max_output_tokens: run.max_output_tokens,
             run,
             budget_remaining,
         })
@@ -325,39 +346,89 @@ impl ProxyState {
     }
 }
 
-/// Serve the proxy forever on a Unix domain socket.
+/// Serve the proxy forever on a Unix domain socket owned by [`SOCKET_GROUP`].
 ///
 /// Startup is fail-closed:
-/// - a stale socket is unlinked, but a regular file/symlink is never deleted;
-/// - the socket is chmod 0660 and, when the `arena-llm` group exists, chowned
-///   to it (a missing group is a warning, not a silent permission failure);
-/// - a self-connect verifies the socket is actually usable before serving.
+/// - a stale socket (`ECONNREFUSED`/`ENOENT` on a probe connection) is
+///   unlinked; a live socket, a non-socket path, or any other probe failure is
+///   refused and never unlinked;
+/// - the socket is chmod 0660, chowned to `arena-llm`, and `st_gid` is verified
+///   after the chown. A missing group, failed chown or gid mismatch is a
+///   startup error, not a warning;
+/// - a self-connect verifies the socket is usable before serving.
+///
+/// Tests and non-production callers that do not want a group can use
+/// [`serve_uds_with_group`] with `None`.
 #[cfg(unix)]
 pub async fn serve_uds(socket_path: impl AsRef<Path>, state: ProxyState) -> Result<(), ProxyError> {
-    use std::os::unix::fs::PermissionsExt as _;
+    serve_uds_with_group(socket_path, state, Some(SOCKET_GROUP)).await
+}
+
+/// Serve the proxy with an explicit socket group.
+///
+/// `Some(group)` is fail-closed: the group must exist, the chown must succeed
+/// and the resulting `st_gid` must match. `None` skips the group requirement
+/// (tests, local development) while still enforcing mode 0660.
+#[cfg(unix)]
+pub async fn serve_uds_with_group(
+    socket_path: impl AsRef<Path>,
+    state: ProxyState,
+    group: Option<&str>,
+) -> Result<(), ProxyError> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let path = socket_path.as_ref();
+    let group_gid = match group {
+        Some(name) => Some((
+            name.to_string(),
+            lookup_group_gid(name).ok_or_else(|| ProxyError::SocketGroupMissing {
+                group: name.to_string(),
+            })?,
+        )),
+        None => None,
+    };
     prepare_socket_path(path)?;
     let listener = tokio::net::UnixListener::bind(path).map_err(|source| ProxyError::Bind {
         path: path.to_path_buf(),
         source,
     })?;
-    if let Err(source) =
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(SOCKET_MODE))
-    {
-        let _ = std::fs::remove_file(path);
-        return Err(ProxyError::Permissions {
+
+    let setup = (|| -> Result<(), ProxyError> {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(SOCKET_MODE)).map_err(
+            |source| ProxyError::Permissions {
+                path: path.to_path_buf(),
+                source,
+            },
+        )?;
+        if let Some((name, expected_gid)) = &group_gid {
+            chown_group_path(path, *expected_gid).map_err(|source| {
+                ProxyError::SocketGroupChown {
+                    group: name.clone(),
+                    source,
+                }
+            })?;
+            let metadata = std::fs::metadata(path).map_err(|source| ProxyError::Inspect {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            let actual_gid = metadata.gid();
+            if actual_gid != *expected_gid {
+                return Err(ProxyError::SocketGroupMismatch {
+                    path: path.to_path_buf(),
+                    group: name.clone(),
+                    expected_gid: *expected_gid,
+                    actual_gid,
+                });
+            }
+        }
+        verify_socket_writable(path).map_err(|source| ProxyError::NotWritable {
             path: path.to_path_buf(),
             source,
-        });
-    }
-    chown_group(path, SOCKET_GROUP);
-    if let Err(source) = verify_socket_writable(path) {
+        })
+    })();
+    if let Err(error) = setup {
         let _ = std::fs::remove_file(path);
-        return Err(ProxyError::NotWritable {
-            path: path.to_path_buf(),
-            source,
-        });
+        return Err(error);
     }
 
     let router = state.router();
@@ -369,24 +440,33 @@ pub async fn serve_uds(socket_path: impl AsRef<Path>, state: ProxyState) -> Resu
             router.oneshot(request).await
         }
     });
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
 
     loop {
+        // Reserve a connection slot before accepting so idle group members
+        // cannot make the server spawn unbounded connection tasks.
+        let permit = match connections.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => continue,
+        };
         let (stream, _addr) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(error) => {
                 tracing::warn!(error = %error, "llm proxy accept failed; retrying");
+                drop(permit);
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
         };
         let service = service.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let io = TokioIo::new(stream);
             let service = TowerToHyperService::new(service);
-            if let Err(error) = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await
-            {
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder.timer(TokioTimer::new());
+            builder.header_read_timeout(HEADER_READ_TIMEOUT);
+            if let Err(error) = builder.serve_connection(io, service).await {
                 if !error.is_incomplete_message() {
                     tracing::warn!(error = %error, "llm proxy connection failed");
                 }
@@ -402,6 +482,29 @@ pub enum ProxyError {
     NotASocket { path: PathBuf },
     #[error("llm socket {path} is already accepting connections; refusing to replace it")]
     AlreadyListening { path: PathBuf },
+    #[error("cannot probe llm socket {path}; refusing to treat it as stale: {source}")]
+    SocketProbe {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("llm socket group {group:?} does not exist; refusing to start")]
+    SocketGroupMissing { group: String },
+    #[error("cannot chown llm socket to group {group:?}: {source}")]
+    SocketGroupChown {
+        group: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "llm socket {path} group mismatch: expected {expected_gid} ({group:?}), got {actual_gid}"
+    )]
+    SocketGroupMismatch {
+        path: PathBuf,
+        group: String,
+        expected_gid: u32,
+        actual_gid: u32,
+    },
     #[error("cannot inspect llm socket path {path}: {source}")]
     Inspect {
         path: PathBuf,
@@ -445,17 +548,33 @@ fn prepare_socket_path(path: &Path) -> Result<(), ProxyError> {
                     path: path.to_path_buf(),
                 });
             }
-            // A dead socket refuses the connection; replace it. A live one
-            // means another backend is serving and must not be unlinked.
-            if std::os::unix::net::UnixStream::connect(path).is_ok() {
-                return Err(ProxyError::AlreadyListening {
-                    path: path.to_path_buf(),
-                });
+            // Only a dead socket (ECONNREFUSED) or a file that vanished between
+            // metadata and the probe (ENOENT) is safe to treat as stale. A
+            // live socket, EACCES or any other probe error is refused.
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(ProxyError::AlreadyListening {
+                        path: path.to_path_buf(),
+                    })
+                }
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ECONNREFUSED)
+                        || error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(ProxyError::SocketProbe {
+                        path: path.to_path_buf(),
+                        source,
+                    })
+                }
             }
-            std::fs::remove_file(path).map_err(|source| ProxyError::Unlink {
-                path: path.to_path_buf(),
-                source,
-            })
+            match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(source) => Err(ProxyError::Unlink {
+                    path: path.to_path_buf(),
+                    source,
+                }),
+            }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(ProxyError::Inspect {
@@ -471,27 +590,6 @@ fn verify_socket_writable(path: &Path) -> std::io::Result<()> {
     // it immediately after startup. This is the same permission check a worker
     // performs when it opens the socket.
     std::os::unix::net::UnixStream::connect(path).map(|_| ())
-}
-
-#[cfg(unix)]
-fn chown_group(path: &Path, group_name: &str) {
-    match lookup_group_gid(group_name) {
-        Some(gid) => {
-            if let Err(error) = chown_group_path(path, gid) {
-                tracing::warn!(
-                    socket = %path.display(),
-                    group = group_name,
-                    error = %error,
-                    "could not chown the llm socket group; workers may be unable to connect"
-                );
-            }
-        }
-        None => tracing::warn!(
-            socket = %path.display(),
-            group = group_name,
-            "llm socket group is not defined on this host; workers may be unable to connect"
-        ),
-    }
 }
 
 #[cfg(unix)]
@@ -542,7 +640,7 @@ async fn chat_handler(State(state): State<ProxyState>, headers: HeaderMap, body:
     let started = Instant::now();
     let request_id = request_id(&headers);
     let mut log_run: Option<AuthorizedRun> = None;
-    let outcome = execute_chat(&state, &headers, body, &mut log_run).await;
+    let outcome = execute_chat(&state, &headers, &request_id, body, &mut log_run).await;
     match &outcome {
         Ok(_) => log_request(
             tracing::Level::INFO,
@@ -563,7 +661,7 @@ async fn chat_handler(State(state): State<ProxyState>, headers: HeaderMap, body:
     }
     let mut response = match outcome {
         Ok(response) => axum::Json(response).into_response(),
-        Err(rejection) => rejection.into_response(),
+        Err(rejection) => rejection.into_response_with(&request_id),
     };
     if let Ok(value) = HeaderValue::from_str(&request_id) {
         response
@@ -594,15 +692,21 @@ fn request_id(headers: &HeaderMap) -> String {
 async fn execute_chat(
     state: &ProxyState,
     headers: &HeaderMap,
+    request_id: &str,
     body: Body,
     log_run: &mut Option<AuthorizedRun>,
 ) -> Result<ChatResponse, Rejection> {
     let token = bearer_token(headers).ok_or_else(Rejection::unauthorized)?;
-    let authorized = state
-        .authorizer
-        .authorize(token)
-        .await
-        .map_err(authorize_rejection)?;
+    let authorized = state.authorizer.authorize(token).await.map_err(|error| {
+        let rejection = authorize_rejection(error);
+        tracing::warn!(
+            request_id,
+            status = rejection.status.as_u16(),
+            kind = rejection.code,
+            "llm proxy authorization failed"
+        );
+        rejection
+    })?;
     *log_run = Some(authorized.clone());
 
     if !content_type_is_json(headers) {
@@ -676,13 +780,26 @@ async fn execute_chat(
     let _permit = tokio::select! {
         biased;
         _ = runtime.cancel.cancelled() => return Err(run_cancelled()),
-        permit = semaphore.acquire_owned() => permit.map_err(|_| {
-            Rejection::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "provider_unavailable",
-                "provider concurrency limit is unavailable",
-            )
-        })?,
+        acquired = tokio::time::timeout(
+            SEMAPHORE_ACQUIRE_TIMEOUT,
+            semaphore.acquire_owned(),
+        ) => match acquired {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                return Err(Rejection::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "provider_unavailable",
+                    "provider concurrency limit is unavailable",
+                ))
+            }
+            Err(_) => {
+                return Err(Rejection::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "provider_busy",
+                    "timed out waiting for a provider concurrency slot",
+                ))
+            }
+        },
     };
 
     let call = provider.chat(&request);
@@ -722,11 +839,12 @@ fn validate_request(authorized: &AuthorizedRun, request: &ChatRequest) -> Result
             ),
         ));
     }
-    if request.max_tokens == 0 || request.max_tokens > MAX_REQUEST_TOKENS {
+    let cap = authorized.max_output_tokens.min(MAX_REQUEST_TOKENS);
+    if request.max_tokens == 0 || request.max_tokens > cap {
         return Err(Rejection::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "max_tokens_exceeded",
-            format!("max_tokens must be between 1 and {MAX_REQUEST_TOKENS}"),
+            format!("max_tokens must be between 1 and {cap}"),
         ));
     }
     Ok(())
@@ -800,8 +918,10 @@ async fn read_body(body: Body, limit: usize) -> Result<Bytes, Rejection> {
     Ok(Bytes::from(collected))
 }
 
-async fn not_found() -> Response {
-    Rejection::new(StatusCode::NOT_FOUND, "not_found", "route not found").into_response()
+async fn not_found(headers: HeaderMap) -> Response {
+    let request_id = request_id(&headers);
+    Rejection::new(StatusCode::NOT_FOUND, "not_found", "route not found")
+        .into_response_with(&request_id)
 }
 
 fn log_request(
@@ -871,6 +991,9 @@ pub struct ErrorBody {
     pub code: String,
     /// Human-readable detail. Logs never include this field.
     pub message: String,
+    /// Correlation id from `X-Request-Id` (or a generated UUID).
+    #[serde(rename = "requestId", default)]
+    pub request_id: String,
 }
 
 struct Rejection {
@@ -905,14 +1028,13 @@ impl Rejection {
             message: lmhub_core::redact::scrub(&error.to_string()),
         }
     }
-}
 
-impl IntoResponse for Rejection {
-    fn into_response(self) -> Response {
+    fn into_response_with(self, request_id: &str) -> Response {
         let envelope = ErrorEnvelope {
             error: ErrorBody {
                 code: self.code.to_string(),
                 message: self.message,
+                request_id: request_id.to_string(),
             },
         };
         (self.status, axum::Json(envelope)).into_response()
@@ -1036,6 +1158,7 @@ mod tests {
             provider_id: "fake".into(),
             model_id: "model-1".into(),
             reasoning: "high".into(),
+            max_output_tokens: 1024,
             repetition: 1,
             attempt: 1,
             status: RunStatus::Running,
@@ -1079,6 +1202,7 @@ mod tests {
             model_id: "model-1".into(),
             reasoning: "high".into(),
             arena_id: "5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d".into(),
+            max_output_tokens: 1024,
             budget_remaining,
             run: run(),
         };
@@ -1125,7 +1249,8 @@ mod tests {
             Body::from(
                 serde_json::to_vec(
                     &ChatRequest::new("model-1", "prompt text that must never be logged")
-                        .with_reasoning(ReasoningLevel::High),
+                        .with_reasoning(ReasoningLevel::High)
+                        .with_max_tokens(128),
                 )
                 .unwrap(),
             ),
@@ -1174,10 +1299,13 @@ mod tests {
 
         let token = "wrong-token-that-must-never-be-logged";
         let (state, _provider) = state("right-token", None, None);
-        let response = chat_handler(State(state), headers(token), request_body()).await;
+        let mut headers = headers(token);
+        headers.insert("x-request-id", HeaderValue::from_static("req-auth-failure"));
+        let response = chat_handler(State(state), headers, request_body()).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let logs = buffer.contents();
         assert!(!logs.contains(token), "{logs}");
+        assert!(logs.contains("req-auth-failure"), "{logs}");
         assert!(logs.contains("unauthorized"), "{logs}");
     }
 
@@ -1220,6 +1348,7 @@ mod tests {
             model_id: "model-1".into(),
             reasoning: "high".into(),
             arena_id: "5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d".into(),
+            max_output_tokens: 1024,
             budget_remaining: None,
             run: run(),
         };
@@ -1259,11 +1388,13 @@ mod tests {
             error: ErrorBody {
                 code: "provider_api".into(),
                 message: "boom".into(),
+                request_id: "req-1".into(),
             },
         };
         let value = serde_json::to_value(envelope).unwrap();
         assert_eq!(value["error"]["code"], "provider_api");
         assert_eq!(value["error"]["message"], "boom");
+        assert_eq!(value["error"]["requestId"], "req-1");
     }
 
     #[test]

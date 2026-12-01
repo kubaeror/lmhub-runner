@@ -106,6 +106,8 @@ fn new_arena(models: &[(&str, &str, &str)], repetitions: u32) -> NewArena {
                 provider_id: (*provider).to_string(),
                 model_id: (*model).to_string(),
                 reasoning: (*reasoning).to_string(),
+                reasoning_levels: None,
+                max_output_tokens: lmhub_arena::db::DEFAULT_MAX_OUTPUT_TOKENS,
             })
             .collect(),
         repetitions,
@@ -322,11 +324,11 @@ async fn retry_increments_attempt_and_links_the_previous_run() {
         eprintln!("skipping: TEST_DATABASE_URL is not set");
         return;
     };
-    let outcome = repo
-        .create_arena(new_arena(&[("openai", "gpt-5.5", "high")], 1), None)
-        .await
-        .unwrap();
+    let mut arena = new_arena(&[("openai", "gpt-5.5", "high")], 1);
+    arena.models[0].max_output_tokens = 2_048;
+    let outcome = repo.create_arena(arena, None).await.unwrap();
     let original = outcome.runs()[0].clone();
+    assert_eq!(original.max_output_tokens, 2_048);
     let original_id = uuid_of(&original);
 
     let claimed = repo.claim_run().await.unwrap().unwrap();
@@ -349,6 +351,7 @@ async fn retry_increments_attempt_and_links_the_previous_run() {
     let retry = repo.retry_run(original_id).await.unwrap();
     assert_eq!(retry.attempt, 2);
     assert_eq!(retry.repetition, original.repetition);
+    assert_eq!(retry.max_output_tokens, original.max_output_tokens);
     assert_eq!(retry.retry_of.as_deref(), Some(original.id.as_str()));
     assert_eq!(retry.status, RunStatus::Queued);
     assert_ne!(retry.id, original.id);
@@ -774,6 +777,10 @@ async fn repository_authorizer_resolves_the_run_and_arena_budget() {
     assert_eq!(authorized.provider_id, "openai");
     assert_eq!(authorized.model_id, "gpt-5.5");
     assert_eq!(authorized.reasoning, "high");
+    assert_eq!(
+        authorized.max_output_tokens,
+        lmhub_arena::db::DEFAULT_MAX_OUTPUT_TOKENS
+    );
     assert_eq!(authorized.arena_id, run.arena_id);
     let budget = authorized.budget_remaining.unwrap();
     assert!((budget - 5.0).abs() < 1e-9, "budget was {budget}");
@@ -790,6 +797,44 @@ async fn repository_authorizer_resolves_the_run_and_arena_budget() {
     assert!((budget - 0.75).abs() < 1e-9, "budget was {budget}");
 
     assert!(authorizer.authorize("not-the-token").await.is_err());
+}
+
+#[tokio::test]
+async fn create_arena_persists_the_clamped_reasoning_and_output_cap() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let mut restricted = new_arena(&[("openai", "gpt-5.5", "medium")], 1);
+    restricted.models[0].reasoning_levels = Some(vec!["high".to_string(), "max".to_string()]);
+    restricted.models[0].max_output_tokens = 2_048;
+    let outcome = repo.create_arena(restricted, None).await.unwrap();
+    let run = outcome.runs()[0].clone();
+    assert_eq!(
+        run.reasoning, "high",
+        "requested medium must persist as high"
+    );
+    assert_eq!(run.max_output_tokens, 2_048);
+
+    let token = repo
+        .create_run_token(uuid_of(&run), Duration::from_secs(60))
+        .await
+        .unwrap();
+    let authorized = RepositoryAuthorizer::new(Arc::new(repo.clone()))
+        .authorize(&token.token)
+        .await
+        .unwrap();
+    assert_eq!(authorized.reasoning, "high");
+    assert_eq!(authorized.max_output_tokens, 2_048);
+
+    let unrestricted = new_arena(&[("openai", "gpt-5.5", "medium")], 1);
+    let outcome = repo.create_arena(unrestricted, None).await.unwrap();
+    assert_eq!(outcome.runs()[0].reasoning, "medium");
+    assert_eq!(
+        outcome.runs()[0].max_output_tokens,
+        lmhub_arena::db::DEFAULT_MAX_OUTPUT_TOKENS
+    );
 }
 
 #[tokio::test]

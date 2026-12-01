@@ -97,11 +97,11 @@ macro_rules! arena_columns {
 
 macro_rules! run_columns {
     () => {
-        "id, arena_id, export_run_id, provider_id, model_id, reasoning, repetition, attempt, \
-         status, agent_status, build_status, preview_status, created_at, started_at, finished_at, \
-         queue_ms, agent_ms, install_ms, build_ms, screenshot_ms, tokens, cost_usd, tool_stats, \
-         error_kind, error_message, container_id, volume_name, export_state, preview_available, \
-         retry_of"
+        "id, arena_id, export_run_id, provider_id, model_id, reasoning, max_output_tokens, \
+         repetition, attempt, status, agent_status, build_status, preview_status, created_at, \
+         started_at, finished_at, queue_ms, agent_ms, install_ms, build_ms, screenshot_ms, \
+         tokens, cost_usd, tool_stats, error_kind, error_message, container_id, volume_name, \
+         export_state, preview_available, retry_of"
     };
 }
 
@@ -128,11 +128,11 @@ macro_rules! update_runs_returning {
 macro_rules! run_columns_qualified {
     () => {
         "r.id, r.arena_id, r.export_run_id, r.provider_id, r.model_id, r.reasoning, \
-         r.repetition, r.attempt, r.status, r.agent_status, r.build_status, r.preview_status, \
-         r.created_at, r.started_at, r.finished_at, r.queue_ms, r.agent_ms, r.install_ms, \
-         r.build_ms, r.screenshot_ms, r.tokens, r.cost_usd, r.tool_stats, r.error_kind, \
-         r.error_message, r.container_id, r.volume_name, r.export_state, r.preview_available, \
-         r.retry_of"
+         r.max_output_tokens, r.repetition, r.attempt, r.status, r.agent_status, \
+         r.build_status, r.preview_status, r.created_at, r.started_at, r.finished_at, \
+         r.queue_ms, r.agent_ms, r.install_ms, r.build_ms, r.screenshot_ms, r.tokens, \
+         r.cost_usd, r.tool_stats, r.error_kind, r.error_message, r.container_id, \
+         r.volume_name, r.export_state, r.preview_available, r.retry_of"
     };
 }
 
@@ -142,7 +142,23 @@ macro_rules! run_columns_qualified {
 pub struct NewRun {
     pub provider_id: String,
     pub model_id: String,
+    /// Requested level. `create_arena` persists the effective (clamped) level
+    /// in `runs.reasoning`; this value remains part of the idempotency hash.
     pub reasoning: String,
+    /// Model-declared reasoning levels resolved by the API from the catalog.
+    /// `None` (or an all-unknown list) leaves `reasoning` unchanged.
+    #[serde(default)]
+    pub reasoning_levels: Option<Vec<String>>,
+    /// Per-run completion cap enforced by the LLM proxy.
+    #[serde(default = "default_max_output_tokens")]
+    pub max_output_tokens: u32,
+}
+
+/// Default completion cap used when an API request omits `maxOutputTokens`.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 16_384;
+
+fn default_max_output_tokens() -> u32 {
+    DEFAULT_MAX_OUTPUT_TOKENS
 }
 
 /// Input for [`ArenaRepository::create_arena`].
@@ -406,9 +422,10 @@ impl ArenaRepository {
                 let run_id = Uuid::new_v4();
                 let insert = sqlx::query(
                     "INSERT INTO runs \
-                     (id, arena_id, export_run_id, provider_id, model_id, reasoning, repetition, \
-                      attempt, status, created_at, export_state, preview_available) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 'queued', $8, 'pending', false)",
+                     (id, arena_id, export_run_id, provider_id, model_id, reasoning, \
+                      max_output_tokens, repetition, attempt, status, created_at, export_state, \
+                      preview_available) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, 'queued', $9, 'pending', false)",
                 )
                 .bind(run_id)
                 .bind(arena_id)
@@ -416,6 +433,9 @@ impl ArenaRepository {
                 .bind(&plan.provider_id)
                 .bind(&plan.model_id)
                 .bind(&plan.reasoning)
+                .bind(i32::try_from(plan.max_output_tokens).map_err(|_| {
+                    DbError::InvalidInput("max_output_tokens does not fit a Postgres int".into())
+                })?)
                 .bind(i32::try_from(plan.repetition).map_err(|_| {
                     DbError::InvalidInput("repetition does not fit a Postgres int".into())
                 })?)
@@ -868,9 +888,11 @@ impl ArenaRepository {
             let new_id = Uuid::new_v4();
             let insert = sqlx::query(
                 "INSERT INTO runs \
-                 (id, arena_id, export_run_id, provider_id, model_id, reasoning, repetition, \
-                  attempt, status, created_at, export_state, preview_available, retry_of) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, 'pending', false, $10)",
+                 (id, arena_id, export_run_id, provider_id, model_id, reasoning, \
+                  max_output_tokens, repetition, attempt, status, created_at, export_state, \
+                  preview_available, retry_of) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, 'pending', false, \
+                  $11)",
             )
             .bind(new_id)
             .bind(previous_arena)
@@ -878,6 +900,10 @@ impl ArenaRepository {
             .bind(&previous.provider_id)
             .bind(&previous.model_id)
             .bind(&previous.reasoning)
+            .bind(
+                i32::try_from(previous.max_output_tokens)
+                    .map_err(|_| DbError::InvalidRow("max_output_tokens"))?,
+            )
             .bind(
                 i32::try_from(previous.repetition)
                     .map_err(|_| DbError::InvalidRow("repetition"))?,
@@ -1580,6 +1606,16 @@ impl NewArena {
                     )));
                 }
             }
+            if model.max_output_tokens == 0 {
+                return Err(DbError::InvalidInput(
+                    "max_output_tokens must be greater than zero".into(),
+                ));
+            }
+            if model.max_output_tokens > i32::MAX as u32 {
+                return Err(DbError::InvalidInput(
+                    "max_output_tokens does not fit a Postgres int".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -1615,7 +1651,11 @@ impl NewArena {
                 planned.push(PlannedRun {
                     provider_id: model.provider_id.clone(),
                     model_id: model.model_id.clone(),
-                    reasoning: model.reasoning.clone(),
+                    reasoning: crate::types::clamp_reasoning(
+                        &model.reasoning,
+                        model.reasoning_levels.as_deref(),
+                    ),
+                    max_output_tokens: model.max_output_tokens,
                     repetition,
                 });
             }
@@ -1628,6 +1668,7 @@ struct PlannedRun {
     provider_id: String,
     model_id: String,
     reasoning: String,
+    max_output_tokens: u32,
     repetition: u32,
 }
 
@@ -1679,6 +1720,7 @@ struct DbRun {
     provider_id: String,
     model_id: String,
     reasoning: String,
+    max_output_tokens: i32,
     repetition: i32,
     attempt: i32,
     status: String,
@@ -1714,6 +1756,8 @@ impl DbRun {
             provider_id: self.provider_id,
             model_id: self.model_id,
             reasoning: self.reasoning,
+            max_output_tokens: u32::try_from(self.max_output_tokens)
+                .map_err(|_| DbError::InvalidRow("max_output_tokens"))?,
             repetition: u32::try_from(self.repetition)
                 .map_err(|_| DbError::InvalidRow("repetition"))?,
             attempt: u32::try_from(self.attempt).map_err(|_| DbError::InvalidRow("attempt"))?,
@@ -1820,6 +1864,11 @@ mod tests {
         });
         let parsed: NewArena = serde_json::from_value(value).unwrap();
         assert_eq!(parsed.max_cost_usd, Some(Decimal::new(5, 0)));
+        assert_eq!(parsed.models[0].reasoning_levels, None);
+        assert_eq!(
+            parsed.models[0].max_output_tokens,
+            DEFAULT_MAX_OUTPUT_TOKENS
+        );
     }
 
     #[test]
@@ -1836,6 +1885,8 @@ mod tests {
                 provider_id: "openai".into(),
                 model_id: "gpt-5.5".into(),
                 reasoning: "high".into(),
+                reasoning_levels: None,
+                max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             }],
             repetitions: 1,
             max_cost_usd: Some(Decimal::new(500, 2)),

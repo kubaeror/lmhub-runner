@@ -16,6 +16,7 @@
 //! `success` is never an independent input: it is derived as
 //! `agentStatus == completed && buildStatus == success`.
 
+use lmhub_core::ReasoningLevel;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -25,6 +26,35 @@ pub const RESULT_SCHEMA_VERSION: u32 = 2;
 pub const PREVIEW_SCHEMA_VERSION: u32 = 1;
 /// Version of the worker spec file written by the backend.
 pub const RUN_SPEC_SCHEMA_VERSION: u32 = 1;
+
+/// Clamp a requested reasoning level to the model's declared levels.
+///
+/// The arena API resolves `reasoning_levels` from the catalog and stores the
+/// clamped value in `runs.reasoning`; the worker spec then carries that
+/// effective level, and the agent's own clamp becomes a no-op. Unknown
+/// declared names are ignored, and an absent/empty/all-unknown declaration or
+/// an unknown requested value leaves the request unchanged (never guessed).
+pub fn clamp_reasoning(requested: &str, levels: Option<&[String]>) -> String {
+    let Some(levels) = levels else {
+        return requested.to_string();
+    };
+    let mut allowed: Vec<ReasoningLevel> = levels
+        .iter()
+        .filter_map(|level| ReasoningLevel::parse_effort(level))
+        .collect();
+    allowed.sort();
+    allowed.dedup();
+    if allowed.is_empty() {
+        return requested.to_string();
+    }
+    let Some(requested_level) = ReasoningLevel::parse_effort(requested) else {
+        return requested.to_string();
+    };
+    requested_level
+        .clamp_to(Some(&allowed))
+        .as_str()
+        .to_string()
+}
 
 /// Admin lifecycle of an arena (one benchmark configuration).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,7 +167,13 @@ pub struct Run {
     pub export_run_id: String,
     pub provider_id: String,
     pub model_id: String,
+    /// Effective reasoning level persisted by `create_arena` (the requested
+    /// level clamped to the model's declared levels). The worker spec and the
+    /// proxy both use this value, so the agent's own clamp is a no-op.
     pub reasoning: String,
+    /// Per-run completion cap requested from the provider. The proxy rejects
+    /// a `ChatRequest.max_tokens` above this value.
+    pub max_output_tokens: u32,
     pub repetition: u32,
     pub attempt: u32,
     pub status: RunStatus,
@@ -823,5 +859,32 @@ mod tests {
         assert!(debug.contains("/run/arena/llm.sock"));
         assert!(!debug.contains("run-token-value"));
         assert!(debug.contains("redacted"));
+    }
+
+    #[test]
+    fn reasoning_clamps_to_the_nearest_declared_level() {
+        let levels = vec!["high".to_string(), "max".to_string()];
+        assert_eq!(clamp_reasoning("medium", Some(&levels)), "high");
+        assert_eq!(clamp_reasoning("off", Some(&levels)), "high");
+        assert_eq!(clamp_reasoning("max", Some(&levels)), "max");
+    }
+
+    #[test]
+    fn reasoning_without_a_declaration_is_unchanged() {
+        assert_eq!(clamp_reasoning("medium", None), "medium");
+        assert_eq!(clamp_reasoning("medium", Some(&[])), "medium");
+    }
+
+    #[test]
+    fn reasoning_with_unknown_levels_is_unchanged() {
+        let unknown = vec!["turbo".to_string(), "ultra".to_string()];
+        assert_eq!(clamp_reasoning("medium", Some(&unknown)), "medium");
+        assert_eq!(clamp_reasoning("turbo", Some(&unknown)), "turbo");
+        let mixed = vec!["turbo".to_string(), "high".to_string()];
+        assert_eq!(clamp_reasoning("medium", Some(&mixed)), "high");
+        assert_eq!(
+            clamp_reasoning("unknown-request", Some(&mixed)),
+            "unknown-request"
+        );
     }
 }

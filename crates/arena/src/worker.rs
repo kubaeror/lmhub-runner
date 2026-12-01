@@ -1307,7 +1307,7 @@ mod tests {
         let provider = build_provider(&spec, &model);
         assert_eq!(provider.id(), "openai");
         assert_eq!(provider.display_name(), "GPT 5.5");
-        assert_eq!(provider.provider_type(), "arena-proxy");
+        assert_eq!(provider.provider_type(), "openai");
         assert_eq!(provider.api_key_env(), "ARENA_PROXY");
         assert!(
             !provider.requires_credentials(),
