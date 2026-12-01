@@ -249,8 +249,8 @@ async fn run_internal(
     std::fs::create_dir_all(home_dir)?;
     let stdout_path = tmp_dir.join(format!("{out_id}.out"));
     let stderr_path = tmp_dir.join(format!("{out_id}.err"));
-    let stdout_file = std::fs::File::create(&stdout_path)?;
-    let stderr_file = std::fs::File::create(&stderr_path)?;
+    let stdout_file = create_capture_file(&stdout_path)?;
+    let stderr_file = create_capture_file(&stderr_path)?;
 
     const MINIMAL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     // nvm/homebrew/asdf installs live outside the minimal set; prepend the
@@ -685,14 +685,102 @@ fn install_seccomp_filter() {
 }
 
 fn file_len(path: &Path) -> u64 {
-    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+    std::fs::symlink_metadata(path)
+        .map(|metadata| {
+            if metadata.is_file() {
+                metadata.len()
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
+}
+
+/// Create a root-owned capture file inside the agent-writable tmp directory.
+///
+/// `O_NOFOLLOW` refuses a pre-planted symlink (the agent knows the deterministic
+/// `out_id` names); the pre-check and post-open `fstat` reject any other
+/// non-regular file. A regular file from a previous invocation is truncated.
+fn create_capture_file(path: &Path) -> Result<std::fs::File> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(CoreError::SandboxUnavailable(format!(
+                "capture path {} is not a safe regular file",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|error| {
+                CoreError::SandboxUnavailable(format!(
+                    "cannot create capture file {}: {error}",
+                    path.display()
+                ))
+            })?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|error| {
+            CoreError::SandboxUnavailable(format!(
+                "cannot create capture file {}: {error}",
+                path.display()
+            ))
+        })?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(CoreError::SandboxUnavailable(format!(
+            "capture path {} is not a regular file",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// Open a capture file for reading without following a symlink. The worker
+/// (root) reads files inside the agent-owned tmp directory; a replaced capture
+/// path must never redirect that read to a private artifact.
+fn open_capture_read(path: &Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return None;
+        }
+        std::fs::File::open(path).ok()?
+    };
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    Some(file)
 }
 
 /// Read up to `max_bytes` from the tail of a capture file without loading
 /// the whole file into memory (capture size is attacker-controlled).
 pub fn read_capture_tail(path: &Path, max_bytes: u64) -> String {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Some(mut file) = open_capture_read(path) else {
         return String::new();
     };
     let Ok(meta) = file.metadata() else {
@@ -872,6 +960,65 @@ mod tests {
         assert!(text.contains('1'), "{text}");
         assert!(text.contains(&home.to_string_lossy().to_string()), "{text}");
         assert!(!text.contains("/etc"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_file_symlinks_are_refused_without_touching_the_target() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("h");
+        let target = tmp.path().join("target.txt");
+        std::fs::write(&target, "ORIGINAL").unwrap();
+
+        // stdout capture path
+        symlink(&target, tmp.path().join("cap.out")).unwrap();
+        let error = run_fixed_command(
+            &["node".to_string(), "--version".to_string()],
+            tmp.path(),
+            tmp.path(),
+            tmp.path(),
+            &home,
+            Duration::from_secs(5),
+            "cap",
+            &SandboxRuntime::Legacy,
+            None,
+            None,
+            &[],
+            CommandLimits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, CoreError::SandboxUnavailable(_)),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "ORIGINAL");
+
+        // stderr capture path (stdout is created first, then rejected).
+        std::fs::remove_file(tmp.path().join("cap.out")).unwrap();
+        symlink(&target, tmp.path().join("cap2.err")).unwrap();
+        let error = run_fixed_command(
+            &["node".to_string(), "--version".to_string()],
+            tmp.path(),
+            tmp.path(),
+            tmp.path(),
+            &home,
+            Duration::from_secs(5),
+            "cap2",
+            &SandboxRuntime::Legacy,
+            None,
+            None,
+            &[],
+            CommandLimits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, CoreError::SandboxUnavailable(_)),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "ORIGINAL");
     }
 
     #[tokio::test]

@@ -314,9 +314,36 @@ fn build_env() -> Vec<(String, String)> {
 
 fn read_capped(path: &Path, max_bytes: u64) -> Vec<u8> {
     use std::io::Read as _;
-    let Ok(file) = std::fs::File::open(path) else {
-        return Vec::new();
+    // Capture files live in the agent-owned tmp dir. Never follow a symlink
+    // swapped in after the sandbox wrote the file.
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        else {
+            return Vec::new();
+        };
+        file
     };
+    #[cfg(not(unix))]
+    let file = {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return Vec::new();
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Vec::new();
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            return Vec::new();
+        };
+        file
+    };
+    if !file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
+        return Vec::new();
+    }
     let mut bytes = Vec::new();
     if file
         .take(max_bytes.saturating_add(1))
@@ -718,6 +745,18 @@ mod tests {
         assert_eq!(artifacts.status, BuildStatus::Timeout);
         assert!(artifacts.build_log.contains("cancelled by worker shutdown"));
         assert!(artifacts.infrastructure_error.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_log_reads_refuse_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "PRIVATE").unwrap();
+        let link = dir.path().join("capture.out");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(read_capped(&link, 1024).is_empty());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "PRIVATE");
     }
 
     #[tokio::test]

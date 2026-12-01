@@ -1219,12 +1219,14 @@ mod tests {
         assert_ne!(source_tree_sha256(dir.path()).unwrap(), first);
     }
 
-    /// Opt-in real build + Playwright capture (`ARENA_REAL_PREVIEW=1`). The
-    /// Task 2.3 image smoke test runs this with the baked-in pnpm store,
-    /// Playwright and Chromium.
+    /// Opt-in real build + Playwright capture. Ignored by default; Task 2.3
+    /// runs it with `ARENA_REAL_PREVIEW=1` and `-- --ignored` against the
+    /// baked-in pnpm store, Playwright and Chromium.
+    #[ignore = "requires ARENA_REAL_PREVIEW=1, pnpm, and Playwright/Chromium"]
     #[tokio::test]
     async fn real_preview_capture_is_opt_in() {
         if std::env::var("ARENA_REAL_PREVIEW").ok().as_deref() != Some("1") {
+            eprintln!("skipping real preview capture: ARENA_REAL_PREVIEW is not 1");
             return;
         }
         let dir = tempfile::tempdir().unwrap();

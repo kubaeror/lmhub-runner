@@ -20,6 +20,7 @@ FROM node:26-bookworm-slim AS runtime
 ENV DEBIAN_FRONTEND=noninteractive \
     NODE_PATH=/opt/arena/node_modules \
     PLAYWRIGHT_BROWSERS_PATH=/opt/arena/ms-playwright \
+    ARENA_TASKS_DIR=/opt/arena/tasks \
     COREPACK_ENABLE_PROJECT_SPEC=0
 
 RUN apt-get update \
@@ -61,10 +62,20 @@ RUN mkdir -p /work/workspace /work/artifacts /work/.home /work/tmp /work/.pnpm-s
 
 # Seed the shared store with every exact task pin. This is the only step that
 # needs the network; the worker never installs from the registry.
+#
+# The task catalog and the seed script stay in the final image: the backend
+# reads `<ARENA_TASKS_DIR>/<id>.toml|.md` at runtime for /api/tasks, prompt
+# hashing and spec creation. Keep them root-owned and read-only for the agent.
 RUN python3 /opt/arena/prewarm-pnpm-store.py /opt/arena/tasks /work/.pnpm-store \
     && chown -R agent:agent /work/.pnpm-store \
     && chmod -R u+rwX,g+rwX /work/.pnpm-store \
-    && rm -rf /opt/arena/tasks /opt/arena/prewarm-pnpm-store.py
+    && chmod 0755 /opt/arena/prewarm-pnpm-store.py \
+    && chmod -R a-w /opt/arena/tasks \
+    && test -f /opt/arena/tasks/website.toml \
+    && test -f /opt/arena/tasks/website.md \
+    && test -f /opt/arena/tasks/website-3d.toml \
+    && test -f /opt/arena/tasks/website-3d.md \
+    && test -x /opt/arena/prewarm-pnpm-store.py
 
 COPY --from=builder /src/target/release/lmhub-runner /usr/local/bin/lmhub-runner
 
