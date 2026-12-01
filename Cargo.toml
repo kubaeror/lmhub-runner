@@ -6,6 +6,7 @@ members = [
     "crates/providers",
     "crates/sandbox",
     "crates/agent",
+    "crates/arena",
     "crates/tui",
     "xtask",
 ]
@@ -20,6 +21,7 @@ lmhub-modelsdev = { path = "crates/modelsdev" }
 lmhub-providers = { path = "crates/providers" }
 lmhub-sandbox = { path = "crates/sandbox" }
 lmhub-agent = { path = "crates/agent" }
+lmhub-arena = { path = "crates/arena" }
 lmhub-tui = { path = "crates/tui" }
 
 tokio = { version = "1", features = [
@@ -54,6 +56,18 @@ hex = "0.4"
 dirs = "7"
 ratatui = "0.30"
 crossterm = "0.29"
+clap = { version = "4", features = ["derive"] }
+# S3-compatible object storage for the arena (SeaweedFS public bucket and
+# MinIO private/preview buckets). The SDK is only used by `crates/arena`.
+# Default features are off on purpose: the `rustls` feature selects the legacy
+# hyper 0.14 connector, which would duplicate hyper/h2/rustls majors and fail
+# `cargo deny`; `default-https-client` is the modern hyper 1 + aws-lc path.
+aws-sdk-s3 = { version = "1", default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "http-1x",
+    "rt-tokio",
+] }
 
 [package]
 name = "lmhub-runner"
@@ -72,8 +86,10 @@ lmhub-modelsdev = { workspace = true }
 lmhub-providers = { workspace = true }
 lmhub-sandbox = { workspace = true }
 lmhub-agent = { workspace = true }
+lmhub-arena = { workspace = true }
 lmhub-tui = { workspace = true }
 
+clap = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 serde = { workspace = true }

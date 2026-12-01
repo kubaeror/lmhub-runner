@@ -1,0 +1,28 @@
+# Exact pins for the `website-3d` arena task.
+#
+# Never use a range here: every value becomes part of the public prompt and
+# therefore part of `prompt_sha256`. Bumping a version requires the offline
+# store, the lockfile and the published prompt hash to move together.
+id = "website-3d"
+version = 1
+build_command = ["pnpm", "build"]
+preview_entry = "out/index.html"
+source_max_bytes = 104857600
+
+[dependencies]
+next = "16.4.6"
+react = "19.3.1"
+react-dom = "19.3.1"
+typescript = "5.9.3"
+tailwindcss = "4.3.5"
+"@tailwindcss/postcss" = "4.3.5"
+postcss = "8.5.34"
+three = "0.187.0"
+"@react-three/fiber" = "9.8.2"
+"@react-three/drei" = "10.7.9"
+
+[dev_dependencies]
+"@types/node" = "24.19.4"
+"@types/react" = "19.3.3"
+"@types/react-dom" = "19.3.0"
+"@types/three" = "0.187.0"

@@ -30,6 +30,10 @@ skip = [
     { name = "untrusted", version = "0.7" },
     # proc-macro ecosystem splits on syn 2.x/3.x (transitive pins).
     { name = "syn", version = "2" },
+    # aws-sdk-s3's checksum layer (crc-fast) still pins digest 0.10, while
+    # sha2/hmac 0.11 use digest 0.11; both majors are upstream-pinned.
+    { name = "digest", version = "0.10" },
+    { name = "crypto-common", version = "0.1" },
 ]
 
 [sources]

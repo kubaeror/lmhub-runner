@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 2,
+  "model": "gpt-5.5",
+  "modelId": "gpt-5.5",
+  "scenario": "website",
+  "runId": "website_2026-12-01T12-00-00-000Z",
+  "startedAt": "2026-12-01T12:00:00.000Z",
+  "finishedAt": "2026-12-01T12:06:00.000Z",
+  "durationMs": 360000,
+  "turnsUsed": 18,
+  "maxTurns": 30,
+  "totalToolCalls": 12,
+  "toolsCalled": [
+    { "name": "write_file", "count": 10 },
+    { "name": "run_command", "count": 2 }
+  ],
+  "tokenUsage": {
+    "prompt": 120000,
+    "completion": 18000,
+    "total": 138000,
+    "cacheReadTokens": 40000,
+    "cacheWriteTokens": null,
+    "cacheHitRate": 0.3333
+  },
+  "costUsd": 0.42,
+  "stopReason": "end_turn",
+  "success": true,
+  "status": "completed",
+  "errors": [],
+  "warningsCount": 2,
+  "agentStatus": "completed",
+  "buildStatus": "success",
+  "previewAvailable": true,
+  "build": {
+    "installMs": 42000,
+    "buildMs": 51000,
+    "exitCode": 0
+  },
+  "phases": {
+    "queueMs": 1200,
+    "agentMs": 259000,
+    "installMs": 42000,
+    "buildMs": 51000,
+    "screenshotMs": 8000,
+    "totalMs": 360000
+  },
+  "toolStats": [
+    {
+      "name": "write_file",
+      "calls": 10,
+      "ok": 9,
+      "failed": 1,
+      "durationMsTotal": 1200,
+      "durationMsMax": 300,
+      "errors": [{ "message": "path escapes workspace", "count": 1 }]
+    },
+    {
+      "name": "run_command",
+      "calls": 2,
+      "ok": 2,
+      "failed": 0,
+      "durationMsTotal": 400,
+      "durationMsMax": 200,
+      "errors": []
+    }
+  ],
+  "dependencyCheck": {
+    "missing": [],
+    "extra": [],
+    "wrongVersions": []
+  }
+}

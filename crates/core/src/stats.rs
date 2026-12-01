@@ -1,15 +1,20 @@
 use crate::usage::Usage;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Terminal state of a run. `statistics.json` is written for every variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+///
+/// `Deserialize` is additive: the arena metrics mapper reads the persisted
+/// v2 document back (it never writes it), and the wire schema is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RunStatus {
     Completed,
     Error,
     Timeout,
     Cancelled,
+    /// Legacy/public spelling accepted on read; the v2 writer is unchanged.
+    #[serde(alias = "limit_exceeded")]
     LimitExceeded,
 }
 
@@ -103,7 +108,7 @@ pub fn gen_run_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokensBlock {
     pub input: u64,
@@ -115,7 +120,7 @@ pub struct TokensBlock {
     pub cache_hit_ratio: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerformanceBlock {
     pub tokens_per_second: Option<f64>,
@@ -127,7 +132,7 @@ pub struct PerformanceBlock {
     pub max_llm_request_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallsBlock {
     pub total: u64,
@@ -137,7 +142,7 @@ pub struct ToolCallsBlock {
     pub failure_ratio: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheBlock {
     /// Prompt caching was requested for this run (config + provider and model
@@ -147,7 +152,7 @@ pub struct CacheBlock {
     pub provider_cache_used: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PricingBlock {
     pub source: Option<String>,
@@ -184,7 +189,7 @@ impl PricingBlock {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorsBlock {
     pub count: u32,
@@ -199,7 +204,7 @@ pub struct ErrorsBlock {
 pub const SCHEMA_VERSION: u32 = 2;
 
 /// The exact document persisted as `statistics.json`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatisticsDocument {
     /// Schema version of this document ([`SCHEMA_VERSION`] at build time).
@@ -386,5 +391,39 @@ mod tests {
             v["performance"].get("turns").is_none(),
             "the duplicate turns field is gone in v2"
         );
+    }
+
+    #[test]
+    fn document_deserializes_without_changing_the_wire_schema() {
+        let metrics = RunMetrics::new(true, true);
+        let doc = build_document(
+            RunStatus::Completed,
+            "run-1",
+            &RunIdentity {
+                provider: "p".into(),
+                provider_type: "t".into(),
+                family: "f".into(),
+                model: "m".into(),
+                reasoning: "off".into(),
+                started_at: "2026-01-01T00:00:00.000Z".into(),
+            },
+            &metrics,
+            std::time::Duration::from_millis(5),
+            PricingBlock::unavailable(),
+            "errors.log",
+            "2026-01-01T00:00:01.000Z".into(),
+        );
+        let json = serde_json::to_string(&doc).unwrap();
+        let parsed: StatisticsDocument = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.schema_version, SCHEMA_VERSION);
+        assert_eq!(parsed.status, RunStatus::Completed);
+        assert_eq!(parsed.pricing.total_usd, None);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn limit_exceeded_is_accepted_when_reading() {
+        let parsed: RunStatus = serde_json::from_str("\"limit_exceeded\"").unwrap();
+        assert_eq!(parsed, RunStatus::LimitExceeded);
     }
 }

@@ -1,0 +1,817 @@
+//! Domain types and public wire contracts for the arena.
+//!
+//! This module is the **single source of truth** for every status enum and
+//! every struct that crosses a boundary (public bucket, private bucket,
+//! worker spec, admin API). JSON emitted for the display contract is
+//! camelCase; the TOML task definition keeps its snake_case keys because it
+//! is authored by hand.
+//!
+//! Two different "status" concepts exist and must not be confused:
+//!
+//! - [`RunStatus`] — admin lifecycle (`queued` … `finished`), stored in
+//!   Postgres and exposed only by the admin API.
+//! - [`AgentStatus`] — the agent's terminal result, published as both
+//!   `status` and `agentStatus` in the public `result.json`.
+//!
+//! `success` is never an independent input: it is derived as
+//! `agentStatus == completed && buildStatus == success`.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Version of the public `result.json` document.
+pub const RESULT_SCHEMA_VERSION: u32 = 2;
+/// Version of the private `preview.json` marker document.
+pub const PREVIEW_SCHEMA_VERSION: u32 = 1;
+/// Version of the worker spec file written by the backend.
+pub const RUN_SPEC_SCHEMA_VERSION: u32 = 1;
+
+/// Admin lifecycle of an arena (one benchmark configuration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArenaStatus {
+    Queued,
+    Running,
+    Finished,
+    Failed,
+    Cancelled,
+}
+
+/// Admin lifecycle of a single run (one model × task).
+///
+/// This is **not** the public result status; see [`AgentStatus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Queued,
+    Starting,
+    Running,
+    Finished,
+    Failed,
+    Cancelled,
+}
+
+/// Terminal agent result, published as `status`/`agentStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatus {
+    Completed,
+    Error,
+    Timeout,
+    Cancelled,
+    LimitExceeded,
+}
+
+impl AgentStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Error => "error",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::LimitExceeded => "limit_exceeded",
+        }
+    }
+}
+
+/// Outcome of the offline install/build phase.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildStatus {
+    #[default]
+    NotRun,
+    Success,
+    InstallFailed,
+    BuildFailed,
+    Timeout,
+}
+
+/// Outcome of preview packaging. Preview failures never change `success`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewStatus {
+    #[default]
+    NotRun,
+    Success,
+    Failed,
+    Unavailable,
+}
+
+/// Upload/reconciliation state for a finished run's artifacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportState {
+    Pending,
+    Uploaded,
+    Indexed,
+    Failed,
+}
+
+/// A named benchmark configuration: task + pinned catalog + selected models.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Arena {
+    pub id: String,
+    pub name: String,
+    pub task_id: String,
+    pub task_version: u32,
+    /// Public benchmark prompt (rendered task template); safe to publish.
+    pub task_prompt: String,
+    pub prompt_sha256: String,
+    pub catalog_version: Option<String>,
+    pub config: serde_json::Value,
+    pub status: ArenaStatus,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub total_cost_usd: Option<f64>,
+    pub error: Option<String>,
+}
+
+/// One model × task execution. Mirrors the `runs` table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Run {
+    pub id: String,
+    pub arena_id: String,
+    pub export_run_id: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub reasoning: String,
+    pub repetition: u32,
+    pub attempt: u32,
+    pub status: RunStatus,
+    pub agent_status: Option<AgentStatus>,
+    pub build_status: Option<BuildStatus>,
+    pub preview_status: Option<PreviewStatus>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub queue_ms: Option<u64>,
+    pub agent_ms: Option<u64>,
+    pub install_ms: Option<u64>,
+    pub build_ms: Option<u64>,
+    pub screenshot_ms: Option<u64>,
+    /// Raw statistics `tokens` block (jsonb in Postgres).
+    pub tokens: Option<serde_json::Value>,
+    pub cost_usd: Option<f64>,
+    /// Raw statistics `toolCalls` block plus per-tool details (jsonb).
+    pub tool_stats: Option<serde_json::Value>,
+    pub error_kind: Option<String>,
+    pub error_message: Option<String>,
+    pub container_id: Option<String>,
+    pub volume_name: Option<String>,
+    pub export_state: ExportState,
+    pub preview_available: bool,
+    pub retry_of: Option<String>,
+}
+
+/// Task definition loaded from `arena/tasks/<id>.toml`.
+///
+/// The dependency tables must contain exact versions only — a range would
+/// make the published prompt hash meaningless and break the offline store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSpec {
+    pub id: String,
+    pub version: u32,
+    pub build_command: Vec<String>,
+    pub preview_entry: String,
+    #[serde(default = "default_source_max_bytes")]
+    pub source_max_bytes: u64,
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, String>,
+    #[serde(default)]
+    pub dev_dependencies: BTreeMap<String, String>,
+}
+
+fn default_source_max_bytes() -> u64 {
+    100 * 1024 * 1024
+}
+
+impl TaskSpec {
+    /// Hard-fail an invalid task definition at load time, not at run time.
+    pub fn validate(&self) -> Result<(), TaskSpecError> {
+        if self.id.is_empty() {
+            return Err(TaskSpecError::EmptyId);
+        }
+        if self.version == 0 {
+            return Err(TaskSpecError::ZeroVersion);
+        }
+        if self.build_command.is_empty() || self.build_command[0].trim().is_empty() {
+            return Err(TaskSpecError::EmptyBuildCommand);
+        }
+        if self
+            .build_command
+            .iter()
+            .any(|part| part.contains('\0') || part.contains('\n'))
+        {
+            return Err(TaskSpecError::InvalidBuildCommand);
+        }
+        if self.preview_entry.is_empty()
+            || self.preview_entry.starts_with('/')
+            || self.preview_entry.split('/').any(|p| p == ".." || p == ".")
+            || !self.preview_entry.ends_with(".html")
+        {
+            return Err(TaskSpecError::InvalidPreviewEntry(
+                self.preview_entry.clone(),
+            ));
+        }
+        if self.source_max_bytes == 0 {
+            return Err(TaskSpecError::ZeroSourceMax);
+        }
+        if self.dependencies.is_empty() {
+            return Err(TaskSpecError::EmptyDependencies);
+        }
+        validate_dependency_table(&self.dependencies, "dependencies")?;
+        validate_dependency_table(&self.dev_dependencies, "devDependencies")?;
+        for name in self.dependencies.keys() {
+            if self.dev_dependencies.contains_key(name) {
+                return Err(TaskSpecError::DuplicateDependency(name.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The exact `package.json` block rendered into the prompt.
+    ///
+    /// `BTreeMap` ordering makes the output stable, which is required for
+    /// `prompt_sha256` to be a reproducible benchmark identifier.
+    pub fn package_json(&self) -> String {
+        let scripts = serde_json::json!({
+            "dev": "next dev",
+            "build": "next build",
+            "start": "next start",
+        });
+        let package = serde_json::json!({
+            "name": self.id,
+            "private": true,
+            "scripts": scripts,
+            "dependencies": self.dependencies,
+            "devDependencies": self.dev_dependencies,
+        });
+        serde_json::to_string_pretty(&package).expect("package.json is serializable")
+    }
+}
+
+fn validate_dependency_table(
+    table: &BTreeMap<String, String>,
+    kind: &'static str,
+) -> Result<(), TaskSpecError> {
+    for (name, version) in table {
+        if name.trim().is_empty() {
+            return Err(TaskSpecError::EmptyDependencyName);
+        }
+        if !is_exact_version(version) {
+            return Err(TaskSpecError::NonExactVersion {
+                name: name.clone(),
+                version: version.clone(),
+                kind,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// True only for a concrete `major.minor.patch` version (optional pre-release
+/// / build suffix). Ranges, tags and partial versions are rejected.
+pub fn is_exact_version(version: &str) -> bool {
+    if version.trim() != version || version.is_empty() {
+        return false;
+    }
+    // Strip build metadata and pre-release: `1.2.3+build`, `1.2.3-rc.1`.
+    let without_build = version.split_once('+').map_or(version, |(v, _)| v);
+    let core = without_build
+        .split_once('-')
+        .map_or(without_build, |(v, _)| v);
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Validation failures for a task definition.
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+pub enum TaskSpecError {
+    #[error("task id must not be empty")]
+    EmptyId,
+    #[error("task version must be at least 1")]
+    ZeroVersion,
+    #[error("build_command must not be empty")]
+    EmptyBuildCommand,
+    #[error("build_command entries must not contain NUL or newlines")]
+    InvalidBuildCommand,
+    #[error("preview_entry must be a relative .html path without `..`: {0}")]
+    InvalidPreviewEntry(String),
+    #[error("source_max_bytes must be greater than zero")]
+    ZeroSourceMax,
+    #[error("the dependency table must not be empty")]
+    EmptyDependencies,
+    #[error("dependency name must not be empty")]
+    EmptyDependencyName,
+    #[error("{kind} entry {name} = {version:?} is not an exact version")]
+    NonExactVersion {
+        name: String,
+        version: String,
+        kind: &'static str,
+    },
+    #[error("dependency {0} appears in both dependencies and devDependencies")]
+    DuplicateDependency(String),
+}
+
+/// Worker spec copied to `/work/spec.json` (mode 0600, unlinked on read).
+///
+/// `model` and `pricing` carry the serialized core values so the worker does
+/// not need to re-resolve the catalog; `pricing` is `null` when unknown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSpecFile {
+    pub schema_version: u32,
+    /// Internal UUID; never the public `runId`.
+    pub internal_run_id: String,
+    pub export_run_id: String,
+    pub arena_id: String,
+    pub provider_id: String,
+    pub model: serde_json::Value,
+    pub reasoning: String,
+    pub task: RunSpecTask,
+    pub proxy: RunSpecProxy,
+    pub limits: RunSpecLimits,
+    pub sandbox: RunSpecSandbox,
+    pub pricing: Option<serde_json::Value>,
+    pub agent_uid: u32,
+    pub agent_gid: u32,
+}
+
+impl RunSpecFile {
+    /// The worker rejects an unknown spec schema instead of guessing fields.
+    pub fn validate(&self) -> Result<(), RunSpecError> {
+        if self.schema_version != RUN_SPEC_SCHEMA_VERSION {
+            return Err(RunSpecError::UnsupportedSchema(self.schema_version));
+        }
+        if self.proxy.token.is_empty() {
+            return Err(RunSpecError::EmptyToken);
+        }
+        if self.export_run_id.is_empty() || self.internal_run_id.is_empty() {
+            return Err(RunSpecError::MissingRunId);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSpecTask {
+    pub id: String,
+    pub version: u32,
+    pub system_prompt: String,
+    pub prompt: String,
+    pub prompt_sha256: String,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSpecProxy {
+    pub socket: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for RunSpecProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunSpecProxy")
+            .field("socket", &self.socket)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSpecLimits {
+    pub max_turns: u32,
+    pub max_output_tokens: u64,
+    pub max_history_tokens: Option<u64>,
+    pub tool_result_max_bytes: u64,
+    pub run_deadline_secs: u64,
+    pub command_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSpecSandbox {
+    pub allowed_commands: Vec<String>,
+    pub read_file_max_bytes: u64,
+    pub write_file_max_bytes: u64,
+    pub walk_max_depth: u32,
+    pub walk_max_entries: u32,
+}
+
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+pub enum RunSpecError {
+    #[error("unsupported worker spec schema version {0}")]
+    UnsupportedSchema(u32),
+    #[error("worker spec proxy token must not be empty")]
+    EmptyToken,
+    #[error("worker spec run ids must not be empty")]
+    MissingRunId,
+}
+
+/// Public `result.json` (schema v2). Contains no source, paths or conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultV2 {
+    pub schema_version: u32,
+    pub model: String,
+    pub model_id: String,
+    pub scenario: String,
+    pub run_id: String,
+    pub started_at: String,
+    pub finished_at: String,
+    /// Wall time from agent start to screenshot finish, queue excluded.
+    pub duration_ms: u64,
+    pub turns_used: u64,
+    pub max_turns: u64,
+    pub total_tool_calls: u64,
+    pub tools_called: Vec<ToolCallCount>,
+    pub token_usage: ResultTokenUsage,
+    /// `None` means pricing is unknown. Serialized as `null`, never `0`.
+    pub cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    pub success: bool,
+    pub status: AgentStatus,
+    pub errors: Vec<String>,
+    pub warnings_count: u32,
+    pub agent_status: AgentStatus,
+    pub build_status: BuildStatus,
+    pub preview_available: bool,
+    pub build: ResultBuild,
+    pub phases: ResultPhases,
+    pub tool_stats: Vec<ToolStat>,
+    pub dependency_check: DependencyCheck,
+}
+
+impl ResultV2 {
+    /// The only definition of success: a completed agent and a good build.
+    /// Preview failure is reported as `previewAvailable=false` only.
+    pub fn compute_success(agent: AgentStatus, build: BuildStatus) -> bool {
+        agent == AgentStatus::Completed && build == BuildStatus::Success
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallCount {
+    pub name: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultTokenUsage {
+    pub prompt: u64,
+    pub completion: u64,
+    pub total: u64,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub cache_hit_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultBuild {
+    pub install_ms: u64,
+    pub build_ms: u64,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultPhases {
+    pub queue_ms: u64,
+    pub agent_ms: u64,
+    pub install_ms: u64,
+    pub build_ms: u64,
+    pub screenshot_ms: u64,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolStat {
+    pub name: String,
+    pub calls: u64,
+    pub ok: u64,
+    pub failed: u64,
+    pub duration_ms_total: u64,
+    pub duration_ms_max: u64,
+    pub errors: Vec<ToolErrorSample>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolErrorSample {
+    pub message: String,
+    pub count: u64,
+}
+
+/// Post-run comparison of the produced `package.json` with the task pins.
+///
+/// A metric, not a hard failure: the build is the hard signal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyCheck {
+    pub missing: Vec<String>,
+    pub extra: Vec<String>,
+    pub wrong_versions: Vec<WrongVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrongVersion {
+    pub name: String,
+    pub expected: String,
+    pub actual: String,
+}
+
+/// Public `arena/index.json`, matching the display `ArenaIndexSchema` and
+/// additionally carrying the arena-specific optional fields.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexV2 {
+    pub generated_at: String,
+    pub runs: Vec<IndexRunV2>,
+}
+
+/// One scenario run (all models) in the public index.
+///
+/// `scenarioTs` is required by the display schema and is the public run id
+/// (`<scenario>_<timestamp>`); see [`scenario_ts_from_run_id`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexRunV2 {
+    pub scenario_ts: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synced_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_attempts: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_error: Option<String>,
+    /// Public benchmark definition; not source code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_sha256: Option<String>,
+    pub models: Vec<IndexModelV2>,
+}
+
+impl IndexRunV2 {
+    /// Build an index entry from a public run id, deriving `scenarioTs` and
+    /// the scenario name. Returns `None` when the id has no valid timestamp.
+    pub fn for_run(run_id: &str) -> Option<Self> {
+        let scenario_ts = scenario_ts_from_run_id(run_id)?;
+        let scenario = scenario_from_run_id(run_id).map(str::to_string);
+        Some(Self {
+            scenario_ts,
+            scenario,
+            ..Self::default()
+        })
+    }
+}
+
+/// One model's entry inside an [`IndexRunV2`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexModelV2 {
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Raw `provider/model` directory (may contain `/`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// URL-safe form of `dir` (`provider~model`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens_in: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens_out: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judge_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub success: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_status: Option<BuildStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_status: Option<AgentStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls_failed: Option<u64>,
+}
+
+/// Preview bucket marker, written after `preview.tar.gz`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewManifest {
+    pub schema_version: u32,
+    pub run_id: String,
+    /// Raw `provider/model` directory.
+    pub model: String,
+    pub task: String,
+    pub static_export: bool,
+    pub entry: String,
+    pub routes: Vec<String>,
+    pub built_at: String,
+    pub build: PreviewBuild,
+    pub source_sha256: String,
+    pub preview_sha256: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewBuild {
+    pub status: BuildStatus,
+    pub exit_code: Option<i32>,
+    pub build_ms: u64,
+}
+
+/// Display rule: `openai/gpt-5.5` → `openai~gpt-5.5`.
+pub fn model_slug(dir: &str) -> String {
+    dir.replace('/', "~")
+}
+
+/// The scenario part of `<scenario>_<timestamp>`; scenario names may contain
+/// underscores, so only the final segment is the timestamp.
+pub fn scenario_from_run_id(run_id: &str) -> Option<&str> {
+    let (scenario, timestamp) = run_id.rsplit_once('_')?;
+    if scenario.is_empty() || !valid_run_timestamp(timestamp) {
+        return None;
+    }
+    Some(scenario)
+}
+
+/// Validate a run id and return its `scenarioTs` value.
+///
+/// The display contract's `scenarioTs` is the run id itself (it parses the
+/// epoch back out of the trailing timestamp). We validate that timestamp
+/// before publishing so an index entry can never carry an unparseable id.
+pub fn scenario_ts_from_run_id(run_id: &str) -> Option<String> {
+    scenario_from_run_id(run_id)?;
+    Some(run_id.to_string())
+}
+
+/// Format used by run ids: `YYYY-MM-DDTHH-MM-SS-mmmZ`.
+fn valid_run_timestamp(ts: &str) -> bool {
+    let bytes = ts.as_bytes();
+    if bytes.len() != 24 {
+        return false;
+    }
+    let digits_at = [
+        0usize, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 22,
+    ];
+    let dash_at = [4usize, 7, 13, 16, 19];
+    if !digits_at.iter().all(|&i| bytes[i].is_ascii_digit())
+        || !dash_at.iter().all(|&i| bytes[i] == b'-')
+        || bytes[10] != b'T'
+        || bytes[23] != b'Z'
+    {
+        return false;
+    }
+    let number = |start: usize, end: usize| -> u32 {
+        ts[start..end]
+            .parse()
+            .expect("structurally numeric timestamp")
+    };
+    let (year, month, day) = (number(0, 4), number(5, 7), number(8, 10));
+    let (hour, minute, second) = (number(11, 13), number(14, 16), number(17, 19));
+    (1970..=9999).contains(&year)
+        && (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && hour < 24
+        && minute < 60
+        && second < 60
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_wire_names_are_stable() {
+        let json = serde_json::to_string(&AgentStatus::LimitExceeded).unwrap();
+        assert_eq!(json, "\"limit_exceeded\"");
+        assert_eq!(
+            serde_json::to_string(&BuildStatus::InstallFailed).unwrap(),
+            "\"install_failed\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PreviewStatus::Unavailable).unwrap(),
+            "\"unavailable\""
+        );
+    }
+
+    #[test]
+    fn run_id_helpers_match_display_rules() {
+        let id = "website_2026-12-01T12-00-00-000Z";
+        assert_eq!(
+            scenario_ts_from_run_id(id).as_deref(),
+            Some("website_2026-12-01T12-00-00-000Z")
+        );
+        assert_eq!(scenario_from_run_id(id), Some("website"));
+        assert_eq!(
+            scenario_from_run_id("website_3d_2026-12-01T12-00-00-000Z"),
+            Some("website_3d")
+        );
+        assert!(scenario_ts_from_run_id("website").is_none());
+        assert!(scenario_ts_from_run_id("website_2026-13-01T12-00-00-000Z").is_none());
+        assert!(scenario_ts_from_run_id("website_2026-12-01T12:00:00.000Z").is_none());
+    }
+
+    #[test]
+    fn index_entry_emits_required_scenario_ts() {
+        let run = IndexRunV2::for_run("website_2026-12-01T12-00-00-000Z").unwrap();
+        assert_eq!(run.scenario.as_deref(), Some("website"));
+        let value = serde_json::to_value(&run).unwrap();
+        assert_eq!(value["scenarioTs"], "website_2026-12-01T12-00-00-000Z");
+    }
+
+    #[test]
+    fn exact_versions_reject_ranges() {
+        assert!(is_exact_version("16.4.6"));
+        assert!(is_exact_version("0.187.0"));
+        assert!(is_exact_version("1.2.3-rc.1"));
+        assert!(!is_exact_version("^16.4.6"));
+        assert!(!is_exact_version("~16.4.6"));
+        assert!(!is_exact_version(">=16.4.6"));
+        assert!(!is_exact_version("16.x"));
+        assert!(!is_exact_version("latest"));
+        assert!(!is_exact_version("16.4"));
+    }
+
+    #[test]
+    fn model_slug_replaces_every_slash() {
+        assert_eq!(model_slug("openai/gpt-5.5"), "openai~gpt-5.5");
+        assert_eq!(model_slug("a/b/c"), "a~b~c");
+    }
+
+    #[test]
+    fn success_requires_completed_agent_and_successful_build() {
+        assert!(ResultV2::compute_success(
+            AgentStatus::Completed,
+            BuildStatus::Success
+        ));
+        assert!(!ResultV2::compute_success(
+            AgentStatus::Completed,
+            BuildStatus::BuildFailed
+        ));
+        assert!(!ResultV2::compute_success(
+            AgentStatus::Error,
+            BuildStatus::Success
+        ));
+    }
+
+    #[test]
+    fn unknown_cost_serializes_as_null() {
+        let usage = ResultTokenUsage {
+            prompt: 1,
+            completion: 2,
+            total: 3,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cache_hit_rate: None,
+        };
+        let value = serde_json::to_value(usage).unwrap();
+        assert!(value.get("cacheReadTokens").is_some());
+        assert!(value["cacheReadTokens"].is_null());
+    }
+
+    #[test]
+    fn worker_spec_debug_never_prints_the_run_token() {
+        let proxy = RunSpecProxy {
+            socket: "/run/arena/llm.sock".into(),
+            token: "run-token-value".into(),
+        };
+        let debug = format!("{proxy:?}");
+        assert!(debug.contains("/run/arena/llm.sock"));
+        assert!(!debug.contains("run-token-value"));
+        assert!(debug.contains("redacted"));
+    }
+}
