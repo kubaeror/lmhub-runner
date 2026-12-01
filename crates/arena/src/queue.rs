@@ -8,11 +8,18 @@
 //!
 //! 1. [`launch_claimed`]: create volume/container, start, copy the 0600 spec,
 //!    mark the run `running` and record the container identity.
-//! 2. [`finish_claimed`]: download the export tree, validate the archive, remove
-//!    the container and volume. It does not decide the agent/build result; the
-//!    caller maps artifacts and calls `mark_finished`.
-//! 3. [`recover`]: adopt labeled running containers; a missing container marks
-//!    the run failed so an explicit retry can create a fresh attempt.
+//! 2. [`finish_claimed`]: download the export tree, then remove the container
+//!    and volume. It does not decide the agent/build result; the caller maps
+//!    artifacts and calls `mark_finished`.
+//! 3. [`recover`]: adopt running containers, recover artifacts from stopped
+//!    containers or orphan labeled volumes, and mark only truly missing runs
+//!    failed.
+//! 4. [`reconcile`]: clean up containers/volumes whose run is already terminal
+//!    or no longer exists, downloading pending artifacts first.
+//!
+//! Artifact safety rule: a container/volume is never removed before its export
+//! has been downloaded to a local path the caller owns. If a download fails,
+//! the container/volume stays in place for a later recovery attempt.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -20,8 +27,14 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::db::{ArenaRepository, DbError, RunContainerRef};
-use crate::docker::{ContainerHandle, DockerError, DockerRuntime, LaunchSpec, MAX_EXPORT_BYTES};
-use crate::types::{Run, RunStatus};
+use crate::docker::{
+    ContainerHandle, DockerError, DockerRuntime, LabeledContainer, LabeledVolume, LaunchSpec,
+    MAX_EXPORT_BYTES,
+};
+use crate::types::{ExportState, Run, RunStatus};
+
+/// Grace period used when recovery has to stop a terminal-run container.
+pub const RECOVERY_STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// Failure raised by queue orchestration. Database and Docker errors keep their
 /// typed variants so the API can map them to stable error codes.
@@ -41,6 +54,59 @@ pub enum QueueError {
     WorkerExit(i64),
     #[error("worker container for run {0} is still running")]
     WorkerStillRunning(String),
+}
+
+/// Export artifacts recovered into a local directory. Batch 5 owns uploading
+/// them; this batch only guarantees they are no longer trapped in Docker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveredArtifacts {
+    pub run_id: String,
+    pub arena_id: String,
+    pub path: PathBuf,
+    /// True when the container was already gone and a helper container read a
+    /// labeled volume instead.
+    pub from_volume: bool,
+}
+
+/// Outcome of a startup recovery pass.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Runs re-attached to a labeled running container.
+    pub adopted: Vec<ContainerHandle>,
+    /// Artifacts downloaded from stopped containers or orphan volumes.
+    pub recovered: Vec<RecoveredArtifacts>,
+    /// Runs where neither a container nor a volume had artifacts.
+    pub failed: Vec<String>,
+    pub removed_containers: Vec<String>,
+    pub removed_volumes: Vec<String>,
+}
+
+/// Outcome of the terminal/orphan reconciliation pass.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub recovered: Vec<RecoveredArtifacts>,
+    pub removed_containers: Vec<String>,
+    pub removed_volumes: Vec<String>,
+}
+
+impl ReconcileReport {
+    fn merge_into(self, report: &mut RecoveryReport) {
+        report.recovered.extend(self.recovered);
+        report.removed_containers.extend(self.removed_containers);
+        report.removed_volumes.extend(self.removed_volumes);
+        report.removed_containers.sort();
+        report.removed_containers.dedup();
+        report.removed_volumes.sort();
+        report.removed_volumes.dedup();
+    }
+}
+
+/// Result of an idempotent cancellation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CancelReport {
+    pub run: Run,
+    /// Downloaded terminal artifacts, when the worker left any behind.
+    pub exported: Option<PathBuf>,
 }
 
 /// Create and start the container for a run already claimed as `starting`.
@@ -106,6 +172,11 @@ pub async fn launch_claimed(
 /// Download the finished worker's export tree, then remove its container and
 /// volume.
 ///
+/// The removal happens only after the archive downloaded successfully. On a
+/// download failure the run is marked failed with `export_download` and the
+/// container/volume are deliberately left in place so recovery can retry
+/// without losing the only artifact copy.
+///
 /// Returns the local export directory. A non-zero worker exit code is an
 /// infrastructure failure (per the worker contract) and marks the run failed;
 /// the downloaded artifacts stay on disk for diagnosis.
@@ -139,69 +210,145 @@ pub async fn finish_claimed(
         return Err(QueueError::WorkerStillRunning(run.id.clone()));
     }
 
-    let download = docker.download_export(&handle, &dest).await;
+    let path = match docker.download_export(&handle, &dest).await {
+        Ok(path) => path,
+        Err(error) => {
+            mark_failed_best_effort(repo, run_id, "export_download", &error.to_string()).await;
+            // Critical: keep the container and volume. They are the only copy.
+            return Err(error.into());
+        }
+    };
+
+    if let Some(code) = info.exit_code {
+        if code != 0 {
+            let message = format!("worker exited with status {code}");
+            mark_failed_best_effort(repo, run_id, "worker_exit", &message).await;
+            if let Err(error) = docker.remove(&handle).await {
+                tracing::warn!(
+                    run_id = %run.id,
+                    error = %error,
+                    "container/volume cleanup failed after worker exit; reconciliation will remove them"
+                );
+            }
+            return Err(QueueError::WorkerExit(code));
+        }
+    }
+
     if let Err(error) = docker.remove(&handle).await {
         tracing::warn!(
             run_id = %run.id,
             error = %error,
-            "could not remove finished worker container; recovery will retry"
+            "container/volume cleanup failed after export download; reconciliation will remove them"
         );
     }
-
-    match download {
-        Ok(path) => {
-            if let Some(code) = info.exit_code {
-                if code != 0 {
-                    let message = format!("worker exited with status {code}");
-                    mark_failed_best_effort(repo, run_id, "worker_exit", &message).await;
-                    return Err(QueueError::WorkerExit(code));
-                }
-            }
-            Ok(path)
-        }
-        Err(error) => {
-            mark_failed_best_effort(repo, run_id, "export_download", &error.to_string()).await;
-            Err(error.into())
-        }
-    }
+    Ok(path)
 }
 
-/// Outcome of a startup recovery pass.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct RecoveryReport {
-    /// Runs re-attached to a labeled running container.
-    pub adopted: Vec<ContainerHandle>,
-    /// Runs whose container is gone; each was marked failed (retryable).
-    pub failed: Vec<String>,
-}
-
-/// Adopt still-running containers by label and fail runs whose container is
-/// gone.
+/// Adopt running containers and recover artifacts from stopped containers or
+/// orphan volumes, then reconcile terminal/orphan resources.
 ///
-/// A `starting` run with a live container is promoted to `running` (the process
-/// was already started before the backend restarted). Running runs are left as
-/// they are.
+/// `export_root` must be a writable directory (normally per-process or per-run
+/// storage). Every recovered path is returned in the report; Batch 5 uploads
+/// them and only then marks the run finished.
 pub async fn recover(
     repo: &ArenaRepository,
     docker: &DockerRuntime,
+    export_root: &Path,
 ) -> Result<RecoveryReport, QueueError> {
     let active = repo.recover().await?;
-    let containers = docker.adopt_running().await?;
-    let mut by_run: HashMap<String, ContainerHandle> = containers
-        .into_iter()
-        .map(|handle| (handle.run_id.clone(), handle))
-        .collect();
-
+    let mut containers = group_containers(docker.list_labeled_containers().await?);
+    let mut volumes = group_volumes(docker.list_labeled_volumes().await?);
     let mut report = RecoveryReport::default();
+
     for run in active {
         let run_id =
             Uuid::parse_str(&run.id).map_err(|_| QueueError::InvalidRunId(run.id.clone()))?;
-        let Some(handle) = by_run.remove(&run.id) else {
+        let run_containers = containers.remove(&run.id).unwrap_or_default();
+        let run_volumes = volumes.remove(&run.id).unwrap_or_default();
+
+        if let Some(running) = run_containers.iter().find(|container| container.running) {
+            if run.status == RunStatus::Starting {
+                let volume = running
+                    .handle
+                    .volume_name
+                    .clone()
+                    .or_else(|| run.volume_name.clone())
+                    .unwrap_or_default();
+                repo.mark_running(
+                    run_id,
+                    RunContainerRef {
+                        container_id: &running.handle.container_id,
+                        volume_name: &volume,
+                    },
+                )
+                .await?;
+            }
+            report.adopted.push(running.handle.clone());
+
+            // Duplicate stopped containers for the same run still hold
+            // artifacts; recover them before cleaning up.
+            for container in run_containers.iter().filter(|container| !container.running) {
+                recover_container_artifacts(
+                    docker,
+                    &container.handle,
+                    &run,
+                    export_root,
+                    &mut report,
+                )
+                .await?;
+                remove_container(docker, &container.handle, &mut report).await?;
+            }
+            continue;
+        }
+
+        if run.status == RunStatus::Starting {
+            if let Some(container) = run_containers.first() {
+                let volume = container
+                    .handle
+                    .volume_name
+                    .clone()
+                    .or_else(|| run.volume_name.clone())
+                    .unwrap_or_default();
+                repo.mark_running(
+                    run_id,
+                    RunContainerRef {
+                        container_id: &container.handle.container_id,
+                        volume_name: &volume,
+                    },
+                )
+                .await?;
+            }
+        }
+
+        let mut recovered_any = false;
+        for container in &run_containers {
+            if let Some(path) =
+                download_container_artifacts(docker, &container.handle, Some(&run), export_root)
+                    .await?
+            {
+                report.recovered.push(recovered(&run, path, false));
+                recovered_any = true;
+                break;
+            }
+        }
+        if !recovered_any {
+            for volume in &run_volumes {
+                if let Some(path) =
+                    download_volume_artifacts(docker, volume, Some(&run), export_root).await?
+                {
+                    report.recovered.push(recovered(&run, path, true));
+                    recovered_any = true;
+                    break;
+                }
+            }
+        }
+
+        if !recovered_any {
             let result = repo
                 .mark_failed(
                     run_id,
                     "container_missing",
-                    "container was not running during backend recovery",
+                    "container and volume were missing during backend recovery",
                 )
                 .await;
             match result {
@@ -211,63 +358,360 @@ pub async fn recover(
                 Err(DbError::InvalidTransition { .. }) => {}
                 Err(error) => return Err(error.into()),
             }
+        }
+
+        // Now that the artifacts are local (or provably absent), remove every
+        // container and volume for this run.
+        for container in &run_containers {
+            remove_container(docker, &container.handle, &mut report).await?;
+        }
+        for volume in &run_volumes {
+            remove_volume(docker, volume, &mut report).await?;
+        }
+    }
+
+    let cleanup = reconcile_inner(repo, docker, export_root).await?;
+    cleanup.merge_into(&mut report);
+    Ok(report)
+}
+
+/// Remove containers/volumes whose run is terminal or missing, downloading any
+/// pending artifacts first.
+pub async fn reconcile(
+    repo: &ArenaRepository,
+    docker: &DockerRuntime,
+    export_root: &Path,
+) -> Result<ReconcileReport, QueueError> {
+    reconcile_inner(repo, docker, export_root).await
+}
+
+async fn reconcile_inner(
+    repo: &ArenaRepository,
+    docker: &DockerRuntime,
+    export_root: &Path,
+) -> Result<ReconcileReport, QueueError> {
+    let containers = docker.list_labeled_containers().await?;
+    let volumes = docker.list_labeled_volumes().await?;
+    let mut report = ReconcileReport::default();
+
+    for container in containers {
+        let Some(run) = lookup_run(repo, &container.handle.run_id).await? else {
+            // The container outlived its DB row. Recover whatever it has, then
+            // remove both container and volume.
+            if container.running {
+                ignore_missing_container(
+                    docker.stop(&container.handle, RECOVERY_STOP_GRACE).await,
+                )?;
+            }
+            if let Some(path) =
+                download_container_artifacts(docker, &container.handle, None, export_root).await?
+            {
+                report.recovered.push(RecoveredArtifacts {
+                    run_id: container.handle.run_id.clone(),
+                    arena_id: container.handle.arena_id.clone(),
+                    path,
+                    from_volume: false,
+                });
+            }
+            remove_container(docker, &container.handle, &mut report).await?;
             continue;
         };
-
-        if run.status == RunStatus::Starting {
-            let volume = handle
-                .volume_name
-                .clone()
-                .or_else(|| run.volume_name.clone())
-                .unwrap_or_default();
-            repo.mark_running(
-                run_id,
-                RunContainerRef {
-                    container_id: &handle.container_id,
-                    volume_name: &volume,
-                },
-            )
-            .await?;
+        if run_is_active(run.status) {
+            continue;
         }
-        report.adopted.push(handle);
+
+        let persisted = matches!(
+            run.export_state,
+            ExportState::Uploaded | ExportState::Indexed
+        );
+        if container.running {
+            ignore_missing_container(docker.stop(&container.handle, RECOVERY_STOP_GRACE).await)?;
+        }
+        if !persisted {
+            if let Some(path) =
+                download_container_artifacts(docker, &container.handle, Some(&run), export_root)
+                    .await?
+            {
+                report.recovered.push(recovered(&run, path, false));
+            }
+        }
+        remove_container(docker, &container.handle, &mut report).await?;
     }
+
+    for volume in volumes {
+        if report.removed_volumes.contains(&volume.name) {
+            continue;
+        }
+        let run = lookup_run(repo, &volume.run_id).await?;
+        if let Some(run) = &run {
+            if run_is_active(run.status) {
+                continue;
+            }
+            if matches!(
+                run.export_state,
+                ExportState::Uploaded | ExportState::Indexed
+            ) {
+                remove_volume(docker, &volume, &mut report).await?;
+                continue;
+            }
+        }
+        // Missing run or pending export: recover before removing the volume,
+        // unless a container for the same run already yielded a local copy.
+        let already_recovered = report
+            .recovered
+            .iter()
+            .any(|artifacts| artifacts.run_id == volume.run_id);
+        if !already_recovered {
+            if let Some(path) =
+                download_volume_artifacts(docker, &volume, run.as_ref(), export_root).await?
+            {
+                match &run {
+                    Some(run) => report.recovered.push(recovered(run, path, true)),
+                    None => report.recovered.push(RecoveredArtifacts {
+                        run_id: volume.run_id.clone(),
+                        arena_id: volume.arena_id.clone(),
+                        path,
+                        from_volume: true,
+                    }),
+                }
+            }
+        }
+        remove_volume(docker, &volume, &mut report).await?;
+    }
+
+    report.removed_containers.sort();
+    report.removed_containers.dedup();
+    report.removed_volumes.sort();
+    report.removed_volumes.dedup();
     Ok(report)
 }
 
 /// Stop a running container (SIGTERM then SIGKILL after `grace`), cancel the
-/// run and remove the container/volume.
+/// run, download any terminal artifacts, then remove the container/volume.
 ///
-/// The worker traps SIGTERM and still writes terminal artifacts; if it does not
-/// exit within the grace period Docker sends SIGKILL.
+/// The DB cancellation is attempted even when stopping the container fails, so
+/// a provider/agent run cannot remain valid just because Docker is unhealthy.
+/// A run that finished while SIGTERM was in flight is treated as already
+/// terminal: its export is downloaded before cleanup. Repeating the call is
+/// safe.
 pub async fn cancel_run(
     repo: &ArenaRepository,
     docker: &DockerRuntime,
     run_id: Uuid,
     grace: Duration,
-) -> Result<(), QueueError> {
+    export_root: &Path,
+) -> Result<CancelReport, QueueError> {
     let run = repo.get_run(run_id).await?;
     let handle = handle_from_run(&run).ok();
+
+    let mut stop_error: Option<DockerError> = None;
     if let Some(handle) = &handle {
         match docker.stop(handle, grace).await {
             Ok(_) => {}
             Err(DockerError::ContainerNotFound(_)) => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => stop_error = Some(error),
         }
     }
-    let cancelled = repo.cancel_run(run_id).await;
-    if let Some(handle) = handle {
-        // Remove even when the run reached a terminal state while SIGTERM was
-        // in flight; otherwise a finished/cancelled run leaks its volume.
-        if let Err(error) = docker.remove(&handle).await {
+
+    let cancel_result = repo.cancel_run(run_id).await;
+    let run = match cancel_result {
+        Ok(run) => run,
+        Err(DbError::InvalidTransition { .. }) => repo.get_run(run_id).await?,
+        Err(error) => return Err(error.into()),
+    };
+
+    // If stop reported an error but the worker nevertheless exited, continue
+    // with artifact collection. If it is still running, leave everything in
+    // place for reconciliation after the DB has been cancelled.
+    if let Some(error) = stop_error {
+        if let Some(handle) = &handle {
+            match docker.inspect(handle).await {
+                Ok(info) if !info.running => {}
+                _ => return Err(error.into()),
+            }
+        }
+    }
+
+    let mut exported = None;
+    if let Some(handle) = &handle {
+        let dest = export_recovery_path(export_root, &run.id, "cancel");
+        match docker.download_export(handle, &dest).await {
+            Ok(path) => exported = Some(path),
+            Err(DockerError::ArchiveNotFound(_)) => {}
+            Err(error) => {
+                // Keep the container/volume: the artifacts are still the only
+                // copy. The DB is already cancelled; reconciliation retries.
+                return Err(error.into());
+            }
+        }
+        if let Err(error) = docker.remove(handle).await {
             tracing::warn!(
                 run_id = %run_id,
                 error = %error,
-                "could not remove cancelled worker container"
+                "container/volume cleanup failed after cancel; reconciliation will remove them"
             );
         }
     }
-    cancelled?;
+
+    Ok(CancelReport { run, exported })
+}
+
+fn group_containers(containers: Vec<LabeledContainer>) -> HashMap<String, Vec<LabeledContainer>> {
+    let mut grouped: HashMap<String, Vec<LabeledContainer>> = HashMap::new();
+    for container in containers {
+        grouped
+            .entry(container.handle.run_id.clone())
+            .or_default()
+            .push(container);
+    }
+    grouped
+}
+
+fn group_volumes(volumes: Vec<LabeledVolume>) -> HashMap<String, Vec<LabeledVolume>> {
+    let mut grouped: HashMap<String, Vec<LabeledVolume>> = HashMap::new();
+    for volume in volumes {
+        grouped
+            .entry(volume.run_id.clone())
+            .or_default()
+            .push(volume);
+    }
+    grouped
+}
+
+async fn lookup_run(repo: &ArenaRepository, run_id: &str) -> Result<Option<Run>, QueueError> {
+    let run_id =
+        Uuid::parse_str(run_id).map_err(|_| QueueError::InvalidRunId(run_id.to_string()))?;
+    match repo.get_run(run_id).await {
+        Ok(run) => Ok(Some(run)),
+        Err(DbError::RunNotFound(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn run_is_active(status: RunStatus) -> bool {
+    matches!(
+        status,
+        RunStatus::Queued | RunStatus::Starting | RunStatus::Running
+    )
+}
+
+fn recovered(run: &Run, path: PathBuf, from_volume: bool) -> RecoveredArtifacts {
+    RecoveredArtifacts {
+        run_id: run.id.clone(),
+        arena_id: run.arena_id.clone(),
+        path,
+        from_volume,
+    }
+}
+
+async fn recover_container_artifacts(
+    docker: &DockerRuntime,
+    handle: &ContainerHandle,
+    run: &Run,
+    export_root: &Path,
+    report: &mut RecoveryReport,
+) -> Result<(), QueueError> {
+    if let Some(path) = download_container_artifacts(docker, handle, Some(run), export_root).await?
+    {
+        report.recovered.push(recovered(run, path, false));
+    }
     Ok(())
+}
+
+async fn download_container_artifacts(
+    docker: &DockerRuntime,
+    handle: &ContainerHandle,
+    run: Option<&Run>,
+    export_root: &Path,
+) -> Result<Option<PathBuf>, QueueError> {
+    let run_id = run.map(|run| run.id.as_str()).unwrap_or(&handle.run_id);
+    let dest = export_recovery_path(export_root, run_id, "container");
+    match docker.download_export(handle, &dest).await {
+        Ok(path) => Ok(Some(path)),
+        Err(DockerError::ArchiveNotFound(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn download_volume_artifacts(
+    docker: &DockerRuntime,
+    volume: &LabeledVolume,
+    run: Option<&Run>,
+    export_root: &Path,
+) -> Result<Option<PathBuf>, QueueError> {
+    let run_id = run.map(|run| run.id.as_str()).unwrap_or(&volume.run_id);
+    let dest = export_recovery_path(export_root, run_id, "volume");
+    match docker.download_export_from_volume(volume, &dest).await {
+        Ok(path) => Ok(Some(path)),
+        Err(DockerError::ArchiveNotFound(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn export_recovery_path(export_root: &Path, run_id: &str, source: &str) -> PathBuf {
+    export_root.join(format!(
+        "{run_id}-{source}-export-{}",
+        Uuid::new_v4().simple()
+    ))
+}
+
+async fn remove_container(
+    docker: &DockerRuntime,
+    handle: &ContainerHandle,
+    report: &mut impl ReportRemovals,
+) -> Result<(), QueueError> {
+    docker.remove(handle).await?;
+    report.removed_container(&handle.container_name);
+    if let Some(volume) = &handle.volume_name {
+        report.removed_volume(volume);
+    }
+    Ok(())
+}
+
+async fn remove_volume(
+    docker: &DockerRuntime,
+    volume: &LabeledVolume,
+    report: &mut impl ReportRemovals,
+) -> Result<(), QueueError> {
+    docker.remove_volume(&volume.name).await?;
+    report.removed_volume(&volume.name);
+    Ok(())
+}
+
+fn ignore_missing_container(
+    result: Result<crate::docker::ContainerInfo, DockerError>,
+) -> Result<(), QueueError> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(DockerError::ContainerNotFound(_)) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Small abstraction so recovery and reconciliation can share removal helpers.
+trait ReportRemovals {
+    fn removed_container(&mut self, name: &str);
+    fn removed_volume(&mut self, name: &str);
+}
+
+impl ReportRemovals for RecoveryReport {
+    fn removed_container(&mut self, name: &str) {
+        self.removed_containers.push(name.to_string());
+    }
+
+    fn removed_volume(&mut self, name: &str) {
+        self.removed_volumes.push(name.to_string());
+    }
+}
+
+impl ReportRemovals for ReconcileReport {
+    fn removed_container(&mut self, name: &str) {
+        self.removed_containers.push(name.to_string());
+    }
+
+    fn removed_volume(&mut self, name: &str) {
+        self.removed_volumes.push(name.to_string());
+    }
 }
 
 fn handle_from_run(run: &Run) -> Result<ContainerHandle, QueueError> {
@@ -313,7 +757,7 @@ async fn remove_best_effort(docker: &DockerRuntime, handle: &ContainerHandle) {
         tracing::warn!(
             run_id = %handle.run_id,
             error = %error,
-            "could not remove failed worker container; recovery will retry"
+            "container/volume cleanup failed; reconciliation will remove them"
         );
     }
 }

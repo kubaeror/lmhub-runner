@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgPool, PgPoolOptions, Postgres};
 use sqlx::{FromRow, Transaction};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use time::format_description::FormatItem;
 use time::macros::format_description;
@@ -41,6 +42,33 @@ pub const RUN_TOKEN_GRACE_SECS: u64 = 5 * 60;
 /// Bounded export-id collision retries. Each retry waits exactly 1 ms (plan
 /// Task 1.1); eight attempts survive a whole millisecond of concurrent creates.
 pub const MAX_EXPORT_ID_ATTEMPTS: usize = 8;
+
+/// Observable count of export-id collision retries, used by the integration
+/// tests to prove the warning/retry path ran. Process-local and monotonic.
+static EXPORT_ID_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Number of export-id collisions observed since process start.
+#[doc(hidden)]
+pub fn export_id_retry_count() -> u64 {
+    EXPORT_ID_RETRIES.load(Ordering::Relaxed)
+}
+
+/// Reset the observable retry counter. Test-only; production never calls this.
+#[doc(hidden)]
+pub fn reset_export_id_retry_count() {
+    EXPORT_ID_RETRIES.store(0, Ordering::Relaxed);
+}
+
+fn note_export_id_retry(attempt: usize, arena_id: Uuid, run_id: Uuid, export_id: &str) {
+    EXPORT_ID_RETRIES.fetch_add(1, Ordering::Relaxed);
+    tracing::warn!(
+        attempt = attempt + 1,
+        %arena_id,
+        %run_id,
+        export_run_id = %export_id,
+        "export run id collision; retrying in 1 ms"
+    );
+}
 
 /// Maximum page size for [`ArenaRepository::list_arenas`].
 pub const MAX_LIST_LIMIT: i64 = 200;
@@ -344,7 +372,7 @@ impl ArenaRepository {
 
         let plans = new.planned_runs();
         let mut now = base_now;
-        for _ in 0..MAX_EXPORT_ID_ATTEMPTS {
+        for attempt in 0..MAX_EXPORT_ID_ATTEMPTS {
             let arena_id = Uuid::new_v4();
             let created_at = truncate_to_millis(now);
             let mut tx = self.pool.begin().await?;
@@ -375,13 +403,14 @@ impl ArenaRepository {
                     &new.task_id,
                     created_at + time::Duration::milliseconds(index as i64),
                 )?;
+                let run_id = Uuid::new_v4();
                 let insert = sqlx::query(
                     "INSERT INTO runs \
                      (id, arena_id, export_run_id, provider_id, model_id, reasoning, repetition, \
                       attempt, status, created_at, export_state, preview_available) \
                      VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 'queued', $8, 'pending', false)",
                 )
-                .bind(Uuid::new_v4())
+                .bind(run_id)
                 .bind(arena_id)
                 .bind(&export_run_id)
                 .bind(&plan.provider_id)
@@ -396,6 +425,7 @@ impl ArenaRepository {
                 match insert {
                     Ok(_) => {}
                     Err(error) if is_export_id_conflict(&error) => {
+                        note_export_id_retry(attempt, arena_id, run_id, &export_run_id);
                         collision = true;
                         break;
                     }
@@ -720,17 +750,9 @@ impl ArenaRepository {
     pub async fn cancel_arena(&self, arena_id: Uuid) -> Result<Arena, DbError> {
         let now = OffsetDateTime::now_utc();
         let mut tx = self.pool.begin().await?;
-        let status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM arenas WHERE id = $1 FOR UPDATE")
-                .bind(arena_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some(status) = status else {
-            return Err(DbError::ArenaNotFound(arena_id));
-        };
-        if status != "queued" && status != "running" {
-            return Err(invalid_transition("arena", arena_id, status, "cancelled"));
-        }
+        // Lock order is run rows first, then the arena row. `mark_finished`,
+        // `mark_failed`, `cancel_run`, `claim_run` and `retry_run` all follow
+        // the same order, so a concurrent cancel cannot deadlock with them.
         sqlx::query(
             "UPDATE runs SET status = 'cancelled', \
                  agent_status = COALESCE(agent_status, 'cancelled'), \
@@ -750,11 +772,25 @@ impl ArenaRepository {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE arenas SET status = 'cancelled', finished_at = $2 WHERE id = $1")
-            .bind(arena_id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
+        let updated = sqlx::query(
+            "UPDATE arenas SET status = 'cancelled', finished_at = $2 \
+             WHERE id = $1 AND status IN ('queued', 'running')",
+        )
+        .bind(arena_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM arenas WHERE id = $1")
+                    .bind(arena_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(status) = status else {
+                return Err(DbError::ArenaNotFound(arena_id));
+            };
+            return Err(invalid_transition("arena", arena_id, status, "cancelled"));
+        }
         tx.commit().await?;
         self.get_arena(arena_id).await
     }
@@ -762,10 +798,14 @@ impl ArenaRepository {
     /// Create a new attempt for a failed/cancelled run.
     ///
     /// The new row uses `attempt = previous.attempt + 1`, `retry_of` pointing at
-    /// the previous run and a fresh export id. A terminal arena is reopened as
-    /// `running` because a new queued attempt exists.
+    /// the previous run and a fresh export id.
+    ///
+    /// A failed, cancelled or finished arena is reopened as `running` because a
+    /// new queued attempt exists. This is an explicit admin retry extension,
+    /// not a legal first-attempt transition; the terminal -> running reopen is
+    /// only reachable through this method.
     pub async fn retry_run(&self, run_id: Uuid) -> Result<Run, DbError> {
-        for _ in 0..MAX_EXPORT_ID_ATTEMPTS {
+        for attempt_index in 0..MAX_EXPORT_ID_ATTEMPTS {
             let mut tx = self.pool.begin().await?;
             let previous: Option<DbRun> =
                 sqlx::query_as(select_runs!("FROM runs WHERE id = $1 FOR UPDATE"))
@@ -794,14 +834,6 @@ impl ArenaRepository {
             let Some(arena_status) = arena_status else {
                 return Err(DbError::ArenaNotFound(previous_arena));
             };
-            if arena_status == "cancelled" {
-                return Err(invalid_transition(
-                    "arena",
-                    previous_arena,
-                    arena_status,
-                    "running(retry)",
-                ));
-            }
 
             let scenario = crate::types::scenario_from_run_id(&previous.export_run_id)
                 .ok_or_else(|| DbError::InvalidRow("export_run_id"))?;
@@ -836,6 +868,7 @@ impl ArenaRepository {
             match insert {
                 Ok(_) => {}
                 Err(error) if is_export_id_conflict(&error) => {
+                    note_export_id_retry(attempt_index, previous_arena, new_id, &export_id);
                     tx.rollback().await?;
                     tokio::time::sleep(Duration::from_millis(1)).await;
                     continue;
@@ -847,7 +880,7 @@ impl ArenaRepository {
                 Err(error) => return Err(error.into()),
             }
 
-            if arena_status == "finished" || arena_status == "failed" {
+            if matches!(arena_status.as_str(), "finished" | "failed" | "cancelled") {
                 sqlx::query(
                     "UPDATE arenas SET status = 'running', finished_at = NULL, error = NULL \
                      WHERE id = $1",
@@ -893,14 +926,35 @@ impl ArenaRepository {
                 export_state_str(state),
             ));
         }
+        // Compare-and-swap on the observed state. A read-then-unconditional
+        // UPDATE could demote `indexed` when another uploader transitions the
+        // row between the read and the write.
+        let observed = export_state_str(current.export_state);
         let row: Option<DbRun> = sqlx::query_as(update_runs_returning!(
-            "UPDATE runs SET export_state = $2 WHERE id = $1"
+            "UPDATE runs SET export_state = $2 WHERE id = $1 AND export_state = $3"
         ))
         .bind(run_id)
         .bind(export_state_str(state))
+        .bind(observed)
         .fetch_optional(&self.pool)
         .await?;
-        row.ok_or(DbError::RunNotFound(run_id))?.into_contract()
+        match row {
+            Some(row) => row.into_contract(),
+            None => {
+                let now = self.get_run(run_id).await?;
+                if now.export_state == state {
+                    // Another writer already reached the same target; this is
+                    // an idempotent success, not a lost update.
+                    return Ok(now);
+                }
+                Err(invalid_transition(
+                    "run export",
+                    run_id,
+                    export_state_str(now.export_state).to_string(),
+                    export_state_str(state),
+                ))
+            }
+        }
     }
 
     /// Create (or rotate) the run token. Only the SHA-256 hash is stored; the
@@ -1289,11 +1343,16 @@ async fn refresh_arena_tx(
     .await?;
 
     if finished > 0 {
-        let total: Option<Decimal> =
-            sqlx::query_scalar("SELECT SUM(cost_usd) FROM runs WHERE arena_id = $1")
-                .bind(arena_id)
-                .fetch_one(&mut **tx)
-                .await?;
+        // Never label a partial sum as the arena total: if any finished run
+        // has an unknown cost, the total is unknown (NULL), not the sum of the
+        // known costs.
+        let total: Option<Decimal> = sqlx::query_scalar(
+            "SELECT CASE WHEN COUNT(cost_usd) = COUNT(*) THEN SUM(cost_usd) ELSE NULL END \
+             FROM runs WHERE arena_id = $1 AND status = 'finished'",
+        )
+        .bind(arena_id)
+        .fetch_one(&mut **tx)
+        .await?;
         sqlx::query(
             "UPDATE arenas SET status = 'finished', finished_at = now(), total_cost_usd = $2 \
              WHERE id = $1",

@@ -19,13 +19,13 @@
 
 use bollard::errors::Error as BollardError;
 use bollard::models::{
-    ContainerCreateBody, ContainerInspectResponse, ContainerSummary, HostConfig, Mount, MountType,
-    ResourcesUlimits, VolumeCreateRequest,
+    ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerSummaryStateEnum,
+    HostConfig, Mount, MountType, ResourcesUlimits, Volume, VolumeCreateRequest,
 };
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, DownloadFromContainerOptionsBuilder,
-    ListContainersOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
-    StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
+    ListContainersOptionsBuilder, ListVolumesOptionsBuilder, LogsOptionsBuilder,
+    RemoveContainerOptionsBuilder, StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
 };
 use bollard::Docker;
 use bytes::Bytes;
@@ -34,6 +34,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
 
 /// Label carrying the internal run UUID. Recovery matches containers on it.
 pub const RUN_LABEL: &str = "lmhub.arena.run_id";
@@ -100,6 +101,23 @@ pub struct ContainerHandle {
     pub volume_name: Option<String>,
 }
 
+/// One labeled container in any lifecycle state. Recovery must inspect all
+/// states: a stopped worker still owns the only copy of its artifacts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabeledContainer {
+    pub handle: ContainerHandle,
+    pub state: String,
+    pub running: bool,
+}
+
+/// One labeled per-run volume, used when its container is already gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabeledVolume {
+    pub name: String,
+    pub run_id: String,
+    pub arena_id: String,
+}
+
 /// Minimal runtime state used for cancellation and recovery decisions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerInfo {
@@ -119,6 +137,8 @@ pub enum DockerError {
     Io(#[from] std::io::Error),
     #[error("container {0} not found")]
     ContainerNotFound(String),
+    #[error("no export artifacts at {0}")]
+    ArchiveNotFound(String),
     #[error("no worker image configured (set WORKER_IMAGE)")]
     MissingImage,
     #[error("invalid launch spec: {0}")]
@@ -137,6 +157,8 @@ pub enum DockerError {
     },
     #[error("image pull failed: {0}")]
     ImagePull(String),
+    #[error("injected Docker failure (test hook): {0}")]
+    InjectedStopFailure(String),
 }
 
 /// Connected Docker daemon plus worker defaults.
@@ -148,6 +170,9 @@ pub struct DockerRuntime {
     socket_volume: String,
     pnpm_store_volume: String,
     socket_group: String,
+    /// Test-only switch: makes `stop` fail like a daemon error would, so the
+    /// queue's "cancel the DB row even if Docker stop fails" path is testable.
+    stop_fault: Option<String>,
 }
 
 impl DockerRuntime {
@@ -167,6 +192,7 @@ impl DockerRuntime {
                 .unwrap_or_else(|| DEFAULT_SOCKET_VOLUME.to_string()),
             pnpm_store_volume: DEFAULT_PNPM_STORE_VOLUME.to_string(),
             socket_group: DEFAULT_SOCKET_GROUP.to_string(),
+            stop_fault: None,
         })
     }
 
@@ -215,6 +241,13 @@ impl DockerRuntime {
 
     pub fn with_pnpm_store_volume(mut self, volume: impl Into<String>) -> Self {
         self.pnpm_store_volume = volume.into();
+        self
+    }
+
+    /// Test-only fault injection for the stop path.
+    #[doc(hidden)]
+    pub fn with_stop_fault(mut self, message: impl Into<String>) -> Self {
+        self.stop_fault = Some(message.into());
         self
     }
 
@@ -483,6 +516,9 @@ impl DockerRuntime {
         handle: &ContainerHandle,
         grace: Duration,
     ) -> Result<ContainerInfo, DockerError> {
+        if let Some(message) = &self.stop_fault {
+            return Err(DockerError::InjectedStopFailure(message.clone()));
+        }
         let seconds = i32::try_from(grace.as_secs().max(1)).unwrap_or(i32::MAX);
         let options = StopContainerOptionsBuilder::new().t(seconds).build();
         match self
@@ -535,14 +571,14 @@ impl DockerRuntime {
         }
     }
 
-    /// Containers currently running with our run label.
+    /// Every labeled container, in every state (running, created, exited,
+    /// restarting, paused).
     ///
-    /// `status=running` is intentional: a stopped container is not adopted; the
-    /// queue marks its run failed so an explicit retry can create a fresh one.
-    pub async fn adopt_running(&self) -> Result<Vec<ContainerHandle>, DockerError> {
+    /// Recovery needs stopped/exited containers too: they may still hold the
+    /// only copy of the export archive.
+    pub async fn list_labeled_containers(&self) -> Result<Vec<LabeledContainer>, DockerError> {
         let mut filters = HashMap::new();
         filters.insert("label".to_string(), vec![RUN_LABEL.to_string()]);
-        filters.insert("status".to_string(), vec!["running".to_string()]);
         let options = ListContainersOptionsBuilder::new()
             .all(true)
             .filters(&filters)
@@ -550,8 +586,55 @@ impl DockerRuntime {
         let containers = self.docker.list_containers(Some(options)).await?;
         Ok(containers
             .into_iter()
-            .filter_map(handle_from_summary)
+            .filter_map(labeled_from_summary)
             .collect())
+    }
+
+    /// Containers currently running with our run label.
+    pub async fn adopt_running(&self) -> Result<Vec<ContainerHandle>, DockerError> {
+        Ok(self
+            .list_labeled_containers()
+            .await?
+            .into_iter()
+            .filter(|container| container.running)
+            .map(|container| container.handle)
+            .collect())
+    }
+
+    /// Every labeled per-run volume, including volumes whose container is gone.
+    pub async fn list_labeled_volumes(&self) -> Result<Vec<LabeledVolume>, DockerError> {
+        let mut filters = HashMap::new();
+        filters.insert("label".to_string(), vec![RUN_LABEL.to_string()]);
+        let options = ListVolumesOptionsBuilder::new().filters(&filters).build();
+        let response = self.docker.list_volumes(Some(options)).await?;
+        Ok(response
+            .volumes
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(labeled_from_volume)
+            .collect())
+    }
+
+    /// Remove only the container; the per-run volume is left for reconciliation.
+    pub async fn remove_container_only(&self, handle: &ContainerHandle) -> Result<(), DockerError> {
+        let options = RemoveContainerOptionsBuilder::new().force(true).build();
+        match self
+            .docker
+            .remove_container(&handle.container_name, Some(options))
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) if is_not_found(&error) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub async fn volume_exists(&self, volume_name: &str) -> Result<bool, DockerError> {
+        match self.docker.inspect_volume(volume_name).await {
+            Ok(_) => Ok(true),
+            Err(error) if is_not_found(&error) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Download `/work/artifacts/export` into a new directory.
@@ -565,6 +648,77 @@ impl DockerRuntime {
     ) -> Result<PathBuf, DockerError> {
         self.download_archive(handle, "/work/artifacts/export", dest, MAX_EXPORT_BYTES)
             .await
+    }
+
+    /// Recover an export from a labeled volume whose container is gone.
+    ///
+    /// A short-lived helper container mounts the volume read-only at `/work`
+    /// and the normal archive validation/cap applies. The helper is always
+    /// removed; the volume is left for the caller to remove after it owns the
+    /// downloaded copy.
+    pub async fn download_export_from_volume(
+        &self,
+        volume: &LabeledVolume,
+        dest: &Path,
+    ) -> Result<PathBuf, DockerError> {
+        let image = self.worker_image.clone().ok_or(DockerError::MissingImage)?;
+        let helper_name = format!("arena-helper-{}", Uuid::new_v4().simple());
+        // Deliberately not labeled with RUN_LABEL: a helper must never be
+        // mistaken for a worker by a concurrent/repeated recovery scan.
+        let labels = HashMap::from([("lmhub.arena.helper".to_string(), "true".to_string())]);
+        let config = ContainerCreateBody {
+            image: Some(image),
+            entrypoint: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+            labels: Some(labels),
+            host_config: Some(HostConfig {
+                network_mode: Some("none".into()),
+                readonly_rootfs: Some(true),
+                auto_remove: Some(false),
+                memory: Some(256 * 1024 * 1024),
+                pids_limit: Some(64),
+                cap_drop: Some(vec!["ALL".into()]),
+                security_opt: Some(vec!["no-new-privileges".into()]),
+                mounts: Some(vec![Mount {
+                    target: Some("/work".into()),
+                    source: Some(volume.name.clone()),
+                    typ: Some(MountType::VOLUME),
+                    read_only: Some(true),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let options = CreateContainerOptionsBuilder::new()
+            .name(&helper_name)
+            .build();
+        let created = match self.docker.create_container(Some(options), config).await {
+            Ok(created) => created,
+            Err(error) => return Err(error.into()),
+        };
+        let handle = ContainerHandle {
+            container_id: created.id,
+            container_name: helper_name,
+            run_id: volume.run_id.clone(),
+            arena_id: volume.arena_id.clone(),
+            // Do not remove the labeled volume when removing the helper.
+            volume_name: None,
+        };
+        if let Err(error) = self.start(&handle).await {
+            let _ = self.remove_container_only(&handle).await;
+            return Err(error);
+        }
+        let result = self
+            .download_archive(&handle, "/work/artifacts/export", dest, MAX_EXPORT_BYTES)
+            .await;
+        if let Err(error) = self.remove_container_only(&handle).await {
+            tracing::warn!(
+                helper = %handle.container_name,
+                error = %error,
+                "could not remove volume recovery helper container"
+            );
+        }
+        result
     }
 
     pub async fn download_archive(
@@ -593,19 +747,40 @@ impl DockerRuntime {
         let mut downloaded = 0u64;
         let limit = max_bytes.saturating_add(ARCHIVE_OVERHEAD_BYTES);
         while let Some(chunk) = stream.next().await {
-            let bytes = chunk?;
+            let bytes = match chunk {
+                Ok(bytes) => bytes,
+                Err(BollardError::DockerResponseServerError {
+                    status_code: 404, ..
+                }) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&tar_path).await;
+                    return Err(DockerError::ArchiveNotFound(container_path.to_string()));
+                }
+                Err(error) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&tar_path).await;
+                    return Err(error.into());
+                }
+            };
             downloaded = downloaded.saturating_add(bytes.len() as u64);
             if downloaded > limit {
                 drop(file);
                 let _ = tokio::fs::remove_file(&tar_path).await;
                 return Err(DockerError::ArchiveTooLarge(max_bytes));
             }
-            file.write_all(&bytes).await?;
+            if let Err(error) = file.write_all(&bytes).await {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tar_path).await;
+                return Err(error.into());
+            }
         }
         file.flush().await?;
         drop(file);
 
-        tokio::fs::create_dir(dest).await?;
+        if let Err(error) = tokio::fs::create_dir(dest).await {
+            let _ = tokio::fs::remove_file(&tar_path).await;
+            return Err(error.into());
+        }
         let tar_owned = tar_path.clone();
         let dest_owned = dest.to_path_buf();
         let result = tokio::task::spawn_blocking(move || {
@@ -649,26 +824,49 @@ fn container_info(info: ContainerInspectResponse) -> ContainerInfo {
     }
 }
 
-fn handle_from_summary(summary: ContainerSummary) -> Option<ContainerHandle> {
-    let labels = summary.labels.unwrap_or_default();
+fn labeled_from_summary(summary: ContainerSummary) -> Option<LabeledContainer> {
+    let state = summary.state;
+    let running = state == Some(ContainerSummaryStateEnum::RUNNING);
+    let state = state.map(|state| state.to_string()).unwrap_or_default();
+    let handle = handle_from_summary(&summary)?;
+    Some(LabeledContainer {
+        handle,
+        state,
+        running,
+    })
+}
+
+fn handle_from_summary(summary: &ContainerSummary) -> Option<ContainerHandle> {
+    let labels = summary.labels.as_ref()?;
     let run_id = labels.get(RUN_LABEL)?.clone();
     let arena_id = labels.get(ARENA_LABEL).cloned().unwrap_or_default();
     let container_name = summary
         .names
-        .and_then(|names| names.into_iter().next())
+        .as_ref()?
+        .first()
         .map(|name| name.trim_start_matches('/').to_string())?;
-    let volume_name = summary.mounts.and_then(|mounts| {
+    let volume_name = summary.mounts.as_ref().and_then(|mounts| {
         mounts
-            .into_iter()
+            .iter()
             .find(|mount| mount.destination.as_deref() == Some("/work"))
-            .and_then(|mount| mount.name)
+            .and_then(|mount| mount.name.clone())
     });
     Some(ContainerHandle {
-        container_id: summary.id.unwrap_or_default(),
+        container_id: summary.id.clone().unwrap_or_default(),
         container_name,
         run_id,
         arena_id,
         volume_name,
+    })
+}
+
+fn labeled_from_volume(volume: Volume) -> Option<LabeledVolume> {
+    let run_id = volume.labels.get(RUN_LABEL)?.clone();
+    let arena_id = volume.labels.get(ARENA_LABEL).cloned().unwrap_or_default();
+    Some(LabeledVolume {
+        name: volume.name,
+        run_id,
+        arena_id,
     })
 }
 
