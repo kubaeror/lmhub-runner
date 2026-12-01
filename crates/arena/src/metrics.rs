@@ -94,6 +94,11 @@ pub fn map_result(
     stats: &StatisticsDocument,
     ctx: &ResultContext,
 ) -> Result<ResultV2, MetricsError> {
+    if !valid_pipeline_finish(&ctx.finished_at) {
+        return Err(MetricsError::IncompleteStatistics {
+            field: "finishedAt",
+        });
+    }
     let agent_ms = stats
         .duration_ms
         .ok_or(MetricsError::IncompleteStatistics {
@@ -164,6 +169,21 @@ fn map_agent_status(status: CoreRunStatus) -> AgentStatus {
         CoreRunStatus::Timeout => AgentStatus::Timeout,
         CoreRunStatus::Cancelled => AgentStatus::Cancelled,
         CoreRunStatus::LimitExceeded => AgentStatus::LimitExceeded,
+    }
+}
+
+/// The pipeline finish must be a UTC RFC3339 instant at millisecond precision.
+///
+/// An empty default context is the dangerous case: publishing `finishedAt: ""`
+/// would silently break `startedAt + durationMs == finishedAt`. Sub-millisecond
+/// precision is rejected because the public contract is millisecond-based.
+fn valid_pipeline_finish(value: &str) -> bool {
+    if value.is_empty() || !(value.ends_with('Z') || value.ends_with("+00:00")) {
+        return false;
+    }
+    match value.parse::<jiff::Timestamp>() {
+        Ok(timestamp) => timestamp.as_nanosecond() % 1_000_000 == 0,
+        Err(_) => false,
     }
 }
 
@@ -334,13 +354,15 @@ mod tests {
         }
     }
 
+    fn context() -> ResultContext {
+        let mut ctx = ResultContext::new("run_2026-12-01T12-00-00-000Z", "m", "s");
+        ctx.finished_at = "2026-12-01T12:06:00.000Z".into();
+        ctx
+    }
+
     #[test]
     fn unknown_pricing_stays_null() {
-        let result = map_result(
-            &stats(None),
-            &ResultContext::new("run_2026-12-01T12-00-00-000Z", "m", "s"),
-        )
-        .unwrap();
+        let result = map_result(&stats(None), &context()).unwrap();
         assert_eq!(result.cost_usd, None);
         let value = serde_json::to_value(&result).unwrap();
         assert!(value["costUsd"].is_null());
@@ -349,11 +371,7 @@ mod tests {
 
     #[test]
     fn known_pricing_is_copied_verbatim() {
-        let result = map_result(
-            &stats(Some(0.42)),
-            &ResultContext::new("run_2026-12-01T12-00-00-000Z", "m", "s"),
-        )
-        .unwrap();
+        let result = map_result(&stats(Some(0.42)), &context()).unwrap();
         assert_eq!(result.cost_usd, Some(0.42));
     }
 
@@ -395,8 +413,7 @@ mod tests {
 
     #[test]
     fn duration_excludes_queue_and_sums_worker_phases() {
-        let mut ctx = ResultContext::new("run_2026-12-01T12-00-00-000Z", "m", "s");
-        ctx.finished_at = "2026-12-01T12:06:00.000Z".into();
+        let mut ctx = context();
         ctx.queue_ms = 1_200;
         ctx.install_ms = 42_000;
         ctx.build_ms = 51_000;
@@ -413,8 +430,7 @@ mod tests {
     fn public_finish_uses_the_pipeline_end_not_the_statistics_end() {
         let doc = stats(Some(0.1));
         let statistics_finished = doc.finished_at.clone().unwrap();
-        let mut ctx = ResultContext::new("run_2026-12-01T12-00-00-000Z", "m", "s");
-        ctx.finished_at = "2026-12-01T12:06:00.000Z".into();
+        let ctx = context();
         let result = map_result(&doc, &ctx).unwrap();
         assert_eq!(result.finished_at, ctx.finished_at);
         assert_ne!(
@@ -426,7 +442,7 @@ mod tests {
     #[test]
     fn errors_are_redacted_and_capped() {
         let lines: Vec<String> = (0..25).map(|i| format!("error {i}")).collect();
-        let mut ctx = ResultContext::new("run_2026-12-01T12-00-00-000Z", "m", "s");
+        let mut ctx = context();
         ctx.errors_log = lines;
         let result = map_result(&stats(Some(0.1)), &ctx).unwrap();
         assert_eq!(result.errors.len(), MAX_PUBLISHED_ERRORS);
@@ -435,10 +451,40 @@ mod tests {
     }
 
     #[test]
+    fn invalid_pipeline_finish_is_rejected() {
+        let doc = stats(Some(0.1));
+        let err = map_result(&doc, &ResultContext::default()).unwrap_err();
+        assert_eq!(
+            err,
+            MetricsError::IncompleteStatistics {
+                field: "finishedAt"
+            },
+            "the default context must never publish an empty finishedAt"
+        );
+        for bad in [
+            "",
+            "not-a-timestamp",
+            "2026-12-01T12:06:00.123456Z",
+            "2026-12-01T13:06:00+01:00",
+        ] {
+            let mut ctx = context();
+            ctx.finished_at = bad.into();
+            let err = map_result(&doc, &ctx).unwrap_err();
+            assert_eq!(
+                err,
+                MetricsError::IncompleteStatistics {
+                    field: "finishedAt"
+                },
+                "finished_at {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn incomplete_statistics_are_rejected_instead_of_guessed() {
         let mut doc = stats(Some(0.1));
         doc.duration_ms = None;
-        let err = map_result(&doc, &ResultContext::default()).unwrap_err();
+        let err = map_result(&doc, &context()).unwrap_err();
         assert_eq!(
             err,
             MetricsError::IncompleteStatistics {
@@ -469,7 +515,7 @@ mod tests {
             &stats(Some(0.1)),
             &ResultContext {
                 events: events.clone(),
-                ..ResultContext::new("run_2026-12-01T12-00-00-000Z", "m", "s")
+                ..context()
             },
         )
         .unwrap();
@@ -480,7 +526,7 @@ mod tests {
             &stats(Some(0.1)),
             &ResultContext {
                 events,
-                ..ResultContext::new("run_2026-12-01T12-00-00-000Z", "m", "s")
+                ..context()
             },
         )
         .unwrap();
