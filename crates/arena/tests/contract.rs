@@ -6,8 +6,9 @@
 //! independent) and that the index/preview documents round-trip.
 
 use lmhub_arena::metrics::{map_result, ResultContext};
+use lmhub_arena::publish::stats_from_results;
 use lmhub_arena::types::{
-    AgentStatus, BuildStatus, DependencyCheck, IndexV2, PreviewManifest, ResultV2,
+    AgentStatus, ArenaStatsV2, BuildStatus, DependencyCheck, IndexV2, PreviewManifest, ResultV2,
 };
 use lmhub_core::events::RunEvent;
 use lmhub_core::stats::StatisticsDocument;
@@ -17,9 +18,11 @@ const STATISTICS: &str = include_str!("fixtures/statistics.json");
 const EXPECTED_RESULT: &str = include_str!("fixtures/result.json");
 const INDEX: &str = include_str!("fixtures/index.json");
 const PREVIEW: &str = include_str!("fixtures/preview.json");
+const STATS: &str = include_str!("fixtures/stats.json");
 const RESULT_SCHEMA: &str = include_str!("fixtures/schema/result.v2.schema.json");
 const INDEX_SCHEMA: &str = include_str!("fixtures/schema/index.v2.schema.json");
 const PREVIEW_SCHEMA: &str = include_str!("fixtures/schema/preview.v1.schema.json");
+const STATS_SCHEMA: &str = include_str!("fixtures/schema/stats.v2.schema.json");
 
 fn fixture_events() -> Vec<RunEvent> {
     let mut events = Vec::new();
@@ -143,6 +146,9 @@ fn fixtures_validate_against_the_checked_in_schema_mirror() {
 
     let preview: Value = serde_json::from_str(PREVIEW).unwrap();
     validate_schema(PREVIEW_SCHEMA, &preview);
+
+    let stats: Value = serde_json::from_str(STATS).unwrap();
+    validate_schema(STATS_SCHEMA, &stats);
 }
 
 #[test]
@@ -200,4 +206,44 @@ fn preview_fixture_round_trips() {
     let round_trip = serde_json::to_value(&preview).unwrap();
     let expected: Value = serde_json::from_str(PREVIEW).unwrap();
     assert_eq!(round_trip, expected);
+}
+
+#[test]
+fn stats_fixture_is_generated_from_results_and_validates() {
+    let result: ResultV2 = serde_json::from_str(EXPECTED_RESULT).unwrap();
+    let stats = stats_from_results(std::slice::from_ref(&result), "2026-12-01T12:10:00.000Z");
+    let actual = serde_json::to_value(&stats).unwrap();
+    let expected: Value = serde_json::from_str(STATS).unwrap();
+    assert_eq!(actual, expected);
+
+    // The fixture must parse back into the contract type and validate.
+    let parsed: ArenaStatsV2 = serde_json::from_str(STATS).unwrap();
+    assert_eq!(parsed, stats);
+    validate_schema(STATS_SCHEMA, &expected);
+    assert_eq!(stats.tps[0].avg_tps, Some(69.4981));
+    assert_eq!(result.duration_ms, 360_000);
+    assert_eq!(result.phases.agent_ms, 259_000);
+}
+
+#[test]
+fn stats_schema_allows_null_costs_and_omitted_optional_fields() {
+    let result: ResultV2 = serde_json::from_str(EXPECTED_RESULT).unwrap();
+    let mut unknown = result.clone();
+    unknown.cost_usd = None;
+    unknown.success = false;
+    unknown.agent_status = AgentStatus::Error;
+    unknown.status = AgentStatus::Error;
+    let value = serde_json::to_value(stats_from_results(&[unknown], "t")).unwrap();
+    assert!(value["cost"][0]["totalCost"].is_null());
+    assert!(value["cost"][0]["costPerSuccess"].is_null());
+    validate_schema(STATS_SCHEMA, &value);
+
+    let mut no_tps = result;
+    no_tps.phases.agent_ms = 0;
+    no_tps.token_usage.cache_hit_rate = None;
+    let value = serde_json::to_value(stats_from_results(&[no_tps], "t")).unwrap();
+    assert!(value["tps"][0].get("avg_tps").is_none());
+    assert!(value["tps"][0].get("max_tps").is_none());
+    assert!(value["tps"][0].get("avg_cache_hit_rate").is_none());
+    validate_schema(STATS_SCHEMA, &value);
 }

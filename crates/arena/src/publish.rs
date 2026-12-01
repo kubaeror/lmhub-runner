@@ -24,7 +24,7 @@
 
 use crate::config::PUBLIC_PREFIX;
 use crate::db::ArenaRepository;
-use crate::export::{validate_preview_tar, ExportReport, PreviewError, DEFAULT_PREVIEW_MAX_BYTES};
+use crate::export::{validate_preview_tar, ExportReport, PreviewError};
 use crate::s3::{run_object_key, validate_key, ArenaStore, ArenaStores, StoreError};
 use crate::secrets::{
     scan_bytes, scan_source_tar, scan_tar_entries, scan_text_artifact, SecretScanError,
@@ -227,6 +227,9 @@ pub struct PublishRequest<'a> {
     pub result: &'a ResultV2,
     /// `Some` only when the preview tar and both screenshots are available.
     pub preview_manifest: Option<&'a PreviewManifest>,
+    /// Configured `PREVIEW_MAX_BYTES`; the preview tar is revalidated against
+    /// this limit before upload.
+    pub preview_max_bytes: u64,
     pub locker: &'a dyn IndexLock,
     pub repo: Option<&'a dyn ExportStateWriter>,
 }
@@ -273,6 +276,8 @@ pub enum PublishError {
     InvalidExport(String),
     #[error("public result contains private data: {0}")]
     UnsafeResult(String),
+    #[error("refused: {0}")]
+    Refused(String),
     #[error("index lock failed: {0}")]
     Lock(String),
     #[error("database error: {0}")]
@@ -310,16 +315,16 @@ struct PreparedUpload {
 pub async fn publish_export(request: &PublishRequest<'_>) -> Result<PublishReport, PublishError> {
     let run_id = request.run.export_run_id.clone();
     let dir = format!("{}/{}", request.run.provider_id, request.run.model_id);
-    validate_run_id(&run_id)?;
-    validate_run_dir(&dir)?;
-    if request.result.run_id != run_id {
-        return Err(PublishError::InvalidExport(format!(
-            "result runId {:?} does not match export run id {run_id:?}",
-            request.result.run_id
-        )));
-    }
-
-    let prepared = prepare_upload(request, &run_id, &dir)?;
+    // A validation/packaging failure happens before any object upload. It must
+    // still leave a reconciliation signal: `failed` (the repository adapter
+    // refuses to demote an already-indexed row).
+    let prepared = match prepare_validated(request, &run_id, &dir) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            mark_failed(request).await;
+            return Err(error);
+        }
+    };
     let mut report = PublishReport {
         run_id: run_id.clone(),
         dir: dir.clone(),
@@ -411,6 +416,22 @@ struct PublishedCounts {
     stats_models: usize,
 }
 
+fn prepare_validated(
+    request: &PublishRequest<'_>,
+    run_id: &str,
+    dir: &str,
+) -> Result<PreparedUpload, PublishError> {
+    validate_run_id(run_id)?;
+    validate_run_dir(dir)?;
+    if request.result.run_id != run_id {
+        return Err(PublishError::InvalidExport(format!(
+            "result runId {:?} does not match export run id {run_id:?}",
+            request.result.run_id
+        )));
+    }
+    prepare_upload(request, run_id, dir)
+}
+
 fn prepare_upload(
     request: &PublishRequest<'_>,
     run_id: &str,
@@ -423,6 +444,7 @@ fn prepare_upload(
     }
     let result_text = pretty_json(&result)?;
     guard_public_result(&result_text)?;
+    scan_text_artifact("public result.json", &result_text)?;
 
     let mut private = Vec::with_capacity(PRIVATE_FILES.len());
     for (name, content_type) in PRIVATE_FILES {
@@ -468,7 +490,7 @@ fn prepare_upload(
             }
 
             let tar_path = request.report.preview_dir.join("preview.tar.gz");
-            validate_preview_tar(&tar_path, DEFAULT_PREVIEW_MAX_BYTES)?;
+            validate_preview_tar(&tar_path, request.preview_max_bytes)?;
             scan_tar_entries(&tar_path, "preview archive")?;
             let tar_bytes = read_required(&tar_path)?;
 
@@ -569,12 +591,25 @@ async fn write_index_and_stats(
     results.results.insert(current_key, result.clone());
 
     let generated_at = now_ts();
-    let mut index = read_index(request.stores.public.as_ref()).await?;
-    index.generated_at = generated_at.clone();
+    let read = read_index(request.stores.public.as_ref()).await?;
     let entry = index_from_result_with_arena(result, dir, request.arena).ok_or_else(|| {
         PublishError::InvalidExport(format!("run id {run_id:?} is not a valid scenario id"))
     })?;
-    merge_index(&mut index, entry);
+
+    let mut index = if read.recovered {
+        // A corrupt/missing index cannot be merged safely. Rebuild from every
+        // durable result and overlay the current entry (which carries the
+        // benchmark prompt metadata) instead of losing all prior history.
+        let mut rebuilt = build_index_from_results(&results.results, &generated_at, None);
+        merge_index(&mut rebuilt, entry);
+        rebuilt
+    } else {
+        let mut index = read.index;
+        index.generated_at = generated_at.clone();
+        merge_index(&mut index, entry);
+        index
+    };
+    index.generated_at = generated_at.clone();
 
     let values: Vec<ResultV2> = results.results.into_values().collect();
     let stats = stats_from_results(&values, &generated_at);
@@ -592,15 +627,26 @@ async fn write_index_and_stats(
 /// Rebuild `arena/index.json` and `arena/stats.json` from every public result.
 ///
 /// Unknown objects are never deleted. A missing/corrupt index is replaced, and
-/// unparseable result documents are skipped (reported, not fabricated).
+/// unparseable result documents are skipped (reported, not fabricated). An
+/// empty result listing does not erase a non-empty index unless
+/// [`reindex_public_with_force`] is used with `force=true`.
 pub async fn reindex_public(
     stores: &ArenaStores,
     locker: &dyn IndexLock,
 ) -> Result<ReindexReport, PublishError> {
+    reindex_public_with_force(stores, locker, false).await
+}
+
+/// Reindex with an explicit force flag for an empty/renamed bucket.
+pub async fn reindex_public_with_force(
+    stores: &ArenaStores,
+    locker: &dyn IndexLock,
+    force: bool,
+) -> Result<ReindexReport, PublishError> {
     // Lock before listing so a concurrent publish cannot write a result after
     // our listing but before our index write.
     let lease = locker.acquire().await?;
-    let outcome = reindex_locked(stores).await;
+    let outcome = reindex_locked(stores, force).await;
     match outcome {
         Ok(report) => {
             lease.release().await?;
@@ -615,36 +661,86 @@ pub async fn reindex_public(
     }
 }
 
-async fn reindex_locked(stores: &ArenaStores) -> Result<ReindexReport, PublishError> {
-    let previous = read_index(stores.public.as_ref()).await?;
+async fn reindex_locked(stores: &ArenaStores, force: bool) -> Result<ReindexReport, PublishError> {
+    let read = read_index(stores.public.as_ref()).await?;
+    let previous = (!read.recovered).then_some(&read.index);
     let loaded = load_public_results(stores.public.as_ref()).await?;
     let generated_at = now_ts();
 
-    let mut index = IndexV2 {
-        generated_at: generated_at.clone(),
-        runs: Vec::new(),
-    };
+    if !force && loaded.results.is_empty() {
+        let prior_has_runs = previous.is_some_and(|index| !index.runs.is_empty());
+        if prior_has_runs {
+            return Err(PublishError::Refused(
+                "refusing to replace a non-empty arena/index.json with an empty result listing; use force to proceed"
+                    .into(),
+            ));
+        }
+    }
+
+    let mut index = build_index_from_results(&loaded.results, &generated_at, previous);
+    index.generated_at = generated_at.clone();
     let mut skipped = loaded.skipped;
-    for (key, result) in &loaded.results {
+    // `build_index_from_results` skips results whose key/run id cannot produce
+    // an index entry; report those too.
+    for key in loaded.results.keys() {
         let Some(dir) = dir_from_result_key(key) else {
-            tracing::warn!(key, "cannot derive provider/model dir from result key");
             skipped.push(key.clone());
             continue;
         };
-        if let Some(entry) = index_from_result(result, dir) {
-            merge_index(&mut index, entry);
-        } else {
-            tracing::warn!(key, "cannot derive scenario timestamp from result run id");
+        let result = &loaded.results[key];
+        if index_from_result(result, dir).is_none() {
             skipped.push(key.clone());
         }
     }
     skipped.sort();
     skipped.dedup();
 
-    // Public benchmark prompts and sync bookkeeping are not derivable from
-    // result.json. Keep them from a valid prior index for runs that still
-    // exist; a rebuild in a fresh bucket simply omits the optional fields
-    // instead of inventing them.
+    let values: Vec<ResultV2> = loaded.results.values().cloned().collect();
+    let stats = stats_from_results(&values, &generated_at);
+
+    put_json(stores.public.as_ref(), INDEX_KEY, &index).await?;
+    put_json(stores.public.as_ref(), STATS_KEY, &stats).await?;
+
+    Ok(ReindexReport {
+        generated_at,
+        result_count: loaded.results.len(),
+        skipped,
+        index_runs: index.runs.len(),
+        stats_models: stats.cost.len(),
+        index_key: INDEX_KEY.to_string(),
+        stats_key: STATS_KEY.to_string(),
+    })
+}
+
+/// Build an index from every durable result key.
+fn build_index_from_results(
+    results: &BTreeMap<String, ResultV2>,
+    generated_at: &str,
+    previous: Option<&IndexV2>,
+) -> IndexV2 {
+    let mut index = IndexV2 {
+        generated_at: generated_at.to_string(),
+        runs: Vec::new(),
+    };
+    for (key, result) in results {
+        if let Some(dir) = dir_from_result_key(key) {
+            if let Some(entry) = index_from_result(result, dir) {
+                merge_index(&mut index, entry);
+            }
+        }
+    }
+    if let Some(previous) = previous {
+        preserve_index_metadata(&mut index, previous);
+    }
+    index
+}
+
+/// Keep fields owned by the judge/sync layer when rebuilding from results.
+///
+/// `result.json` has no judge score or sync bookkeeping; rebuilding must not
+/// erase values that a prior valid index supplied. The judge is the only writer
+/// of `judgeScore`, so it always wins over a rebuild's `None`.
+fn preserve_index_metadata(index: &mut IndexV2, previous: &IndexV2) {
     for run in &mut index.runs {
         let Some(old) = previous
             .runs
@@ -663,23 +759,18 @@ async fn reindex_locked(stores: &ArenaStores) -> Result<ReindexReport, PublishEr
         run.stale = old.stale;
         run.sync_attempts = old.sync_attempts;
         run.sync_error = old.sync_error.clone();
+        for model in &mut run.models {
+            if model.judge_score.is_none() {
+                if let Some(old_model) = old
+                    .models
+                    .iter()
+                    .find(|old_model| same_model(old_model, model))
+                {
+                    model.judge_score = old_model.judge_score;
+                }
+            }
+        }
     }
-
-    let values: Vec<ResultV2> = loaded.results.values().cloned().collect();
-    let stats = stats_from_results(&values, &generated_at);
-
-    put_json(stores.public.as_ref(), INDEX_KEY, &index).await?;
-    put_json(stores.public.as_ref(), STATS_KEY, &stats).await?;
-
-    Ok(ReindexReport {
-        generated_at,
-        result_count: loaded.results.len(),
-        skipped,
-        index_runs: index.runs.len(),
-        stats_models: stats.cost.len(),
-        index_key: INDEX_KEY.to_string(),
-        stats_key: STATS_KEY.to_string(),
-    })
 }
 
 struct LoadedResults {
@@ -804,7 +895,15 @@ pub fn merge_index(index: &mut IndexV2, entry: IndexRunV2) {
                 .iter_mut()
                 .find(|old| same_model(old, &model))
             {
-                Some(old) => *old = model,
+                Some(old) => {
+                    let mut replacement = model;
+                    // `judgeScore` is written by the judge, not by a new
+                    // result upload; an upload must not erase it.
+                    if replacement.judge_score.is_none() {
+                        replacement.judge_score = old.judge_score;
+                    }
+                    *old = replacement;
+                }
                 None => existing.models.push(model),
             }
         }
@@ -855,15 +954,28 @@ fn same_model(a: &IndexModelV2, b: &IndexModelV2) -> bool {
 ///
 /// Unknown costs stay `null`: if any run for a model has no price, the total
 /// and derived averages are withheld rather than summing a known subset.
-/// Throughput uses completion tokens over the public `durationMs`; runs with
-/// zero duration/tokens contribute no TPS sample. Cache-hit averages include
-/// only runs that report a rate.
+///
+/// TPS is **model throughput**, not total wall time: completion tokens over
+/// `phases.agentMs` (the agent loop, including its own tool waits), excluding
+/// install/build/screenshot. Runs with zero completion tokens or zero agent
+/// time contribute no TPS sample. Cache-hit averages include only runs that
+/// report a rate.
+///
+/// Cost rows are keyed by `modelId` (display name in `model`), matching the TPS
+/// keying. Public results do not carry a provider id, so providers sharing the
+/// same model id are intentionally aggregated; different model ids are never
+/// merged even when their display names match.
 pub fn stats_from_results(results: &[ResultV2], generated_at: &str) -> ArenaStatsV2 {
     let mut cost: BTreeMap<String, CostAccumulator> = BTreeMap::new();
     let mut tps: BTreeMap<String, TpsAccumulator> = BTreeMap::new();
 
     for result in results {
-        let cost_acc = cost.entry(result.model.clone()).or_default();
+        let cost_acc = cost
+            .entry(result.model_id.clone())
+            .or_insert_with(|| CostAccumulator {
+                model: result.model.clone(),
+                ..CostAccumulator::default()
+            });
         cost_acc.runs = cost_acc.runs.saturating_add(1);
         cost_acc.successes = cost_acc
             .successes
@@ -885,8 +997,9 @@ pub fn stats_from_results(results: &[ResultV2], generated_at: &str) -> ArenaStat
                 ..TpsAccumulator::default()
             });
         tps_acc.run_count = tps_acc.run_count.saturating_add(1);
-        if result.duration_ms > 0 && result.token_usage.completion > 0 {
-            let value = result.token_usage.completion as f64 / (result.duration_ms as f64 / 1000.0);
+        let agent_ms = result.phases.agent_ms;
+        if agent_ms > 0 && result.token_usage.completion > 0 {
+            let value = result.token_usage.completion as f64 / (agent_ms as f64 / 1000.0);
             if value.is_finite() && value >= 0.0 {
                 tps_acc.tps_sum += value;
                 tps_acc.tps_count = tps_acc.tps_count.saturating_add(1);
@@ -902,11 +1015,11 @@ pub fn stats_from_results(results: &[ResultV2], generated_at: &str) -> ArenaStat
     }
 
     let cost = cost
-        .into_iter()
-        .map(|(model, acc)| {
+        .into_values()
+        .map(|acc| {
             let total_cost = (!acc.cost_unknown).then(|| round(acc.cost_sum, 6));
             ArenaCostEntry {
-                model,
+                model: acc.model,
                 runs: acc.runs,
                 successes: acc.successes,
                 success_rate: if acc.runs == 0 {
@@ -950,6 +1063,7 @@ pub fn stats_from_results(results: &[ResultV2], generated_at: &str) -> ArenaStat
 
 #[derive(Default)]
 struct CostAccumulator {
+    model: String,
     runs: u64,
     successes: u64,
     total_tokens: u64,
@@ -968,19 +1082,36 @@ struct TpsAccumulator {
     cache_count: u64,
 }
 
-async fn read_index(store: &dyn ArenaStore) -> Result<IndexV2, PublishError> {
+struct ReadIndex {
+    index: IndexV2,
+    /// True when the object was missing or invalid. Callers must rebuild from
+    /// durable results instead of merging into an empty index (which would
+    /// erase prior history).
+    recovered: bool,
+}
+
+async fn read_index(store: &dyn ArenaStore) -> Result<ReadIndex, PublishError> {
     match store.get(INDEX_KEY).await? {
         Some(bytes) => match serde_json::from_slice::<IndexV2>(&bytes) {
-            Ok(index) => Ok(index),
+            Ok(index) => Ok(ReadIndex {
+                index,
+                recovered: false,
+            }),
             Err(error) => {
                 tracing::warn!(
                     %error,
-                    "arena/index.json is invalid; starting a fresh index instead of fabricating history"
+                    "arena/index.json is invalid; rebuilding it from public results instead of fabricating history"
                 );
-                Ok(IndexV2::default())
+                Ok(ReadIndex {
+                    index: IndexV2::default(),
+                    recovered: true,
+                })
             }
         },
-        None => Ok(IndexV2::default()),
+        None => Ok(ReadIndex {
+            index: IndexV2::default(),
+            recovered: true,
+        }),
     }
 }
 

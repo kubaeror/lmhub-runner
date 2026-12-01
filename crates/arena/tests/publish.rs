@@ -6,11 +6,11 @@
 use async_trait::async_trait;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use lmhub_arena::export::{ArtifactManifest, ExportReport};
+use lmhub_arena::export::{ArtifactManifest, ExportReport, DEFAULT_PREVIEW_MAX_BYTES};
 use lmhub_arena::publish::{
     dir_from_result_key, index_from_result, merge_index, publish_export, reindex_public,
-    stats_from_results, ExportStateWriter, IndexLock, NoopIndexLock, PublishError, PublishRequest,
-    INDEX_KEY, STATS_KEY,
+    reindex_public_with_force, stats_from_results, ExportStateWriter, IndexLock, NoopIndexLock,
+    PublishError, PublishRequest, INDEX_KEY, STATS_KEY,
 };
 use lmhub_arena::s3::{validate_key, ArenaStore, ArenaStores, MemoryStore, StoreError};
 use lmhub_arena::types::{
@@ -303,25 +303,28 @@ fn recording_stores(
     events: Arc<Mutex<Vec<String>>>,
     public_fail: Arc<Mutex<Option<String>>>,
 ) -> (ArenaStores, Arc<Mutex<Vec<String>>>) {
-    let public_fail_preview = public_fail.clone();
-    let stores = ArenaStores {
-        public: Arc::new(RecordingStore::new(
-            "public",
+    (
+        recording_stores_all(
             events.clone(),
-            public_fail_preview,
-        )),
-        private: Arc::new(RecordingStore::new(
-            "private",
-            events.clone(),
+            public_fail,
             Arc::new(Mutex::new(None)),
-        )),
-        preview: Arc::new(RecordingStore::new(
-            "preview",
-            events.clone(),
             Arc::new(Mutex::new(None)),
-        )),
-    };
-    (stores, events)
+        ),
+        events,
+    )
+}
+
+fn recording_stores_all(
+    events: Arc<Mutex<Vec<String>>>,
+    public_fail: Arc<Mutex<Option<String>>>,
+    private_fail: Arc<Mutex<Option<String>>>,
+    preview_fail: Arc<Mutex<Option<String>>>,
+) -> ArenaStores {
+    ArenaStores {
+        public: Arc::new(RecordingStore::new("public", events.clone(), public_fail)),
+        private: Arc::new(RecordingStore::new("private", events.clone(), private_fail)),
+        preview: Arc::new(RecordingStore::new("preview", events, preview_fail)),
+    }
 }
 
 fn request<'a>(
@@ -337,6 +340,7 @@ fn request<'a>(
         arena: &fixture.arena,
         result: &fixture.result,
         preview_manifest: Some(&fixture.preview),
+        preview_max_bytes: DEFAULT_PREVIEW_MAX_BYTES,
         locker,
         repo,
     }
@@ -433,8 +437,13 @@ async fn publish_uploads_in_contract_order_and_layout() {
     assert_eq!(stats.tps.len(), 1);
     assert_eq!(stats.tps[0].model_id, "gpt-5.5");
     assert_eq!(stats.tps[0].run_count, 1);
-    assert_eq!(stats.tps[0].avg_tps, Some(50.0));
+    // 18k completion tokens / 259s agent phase = ~69.5 TPS; total wall time
+    // (360s) would incorrectly report 50.
+    assert_eq!(stats.tps[0].avg_tps, Some(69.4981));
+    assert_eq!(stats.tps[0].max_tps, Some(69.4981));
     assert_eq!(stats.tps[0].avg_cache_hit_rate, Some(0.3333));
+    assert_eq!(published.duration_ms, 360_000);
+    assert_eq!(published.phases.agent_ms, 259_000);
 
     // Raw TPS fields use the display's snake_case spelling.
     let stats_json: serde_json::Value = serde_json::from_slice(&stats_bytes).unwrap();
@@ -450,11 +459,13 @@ async fn public_result_with_private_paths_is_rejected_before_upload() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let fail = Arc::new(Mutex::new(None));
     let (stores, events) = recording_stores(events, fail);
-    let error = publish_export(&request(&stores, &fixture, &NoopIndexLock, None))
+    let repo = RecordingRepo::new();
+    let error = publish_export(&request(&stores, &fixture, &NoopIndexLock, Some(&repo)))
         .await
         .unwrap_err();
     assert!(matches!(error, PublishError::UnsafeResult(_)));
     assert!(events.lock().unwrap().is_empty());
+    assert_eq!(repo.states(), vec![ExportState::Failed]);
 }
 
 #[tokio::test]
@@ -470,11 +481,13 @@ async fn invalid_preview_tar_is_rejected_before_any_upload() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let fail = Arc::new(Mutex::new(None));
     let (stores, events) = recording_stores(events, fail);
-    let error = publish_export(&request(&stores, &fixture, &NoopIndexLock, None))
+    let repo = RecordingRepo::new();
+    let error = publish_export(&request(&stores, &fixture, &NoopIndexLock, Some(&repo)))
         .await
         .unwrap_err();
     assert!(matches!(error, PublishError::Preview(_)));
     assert!(events.lock().unwrap().is_empty());
+    assert_eq!(repo.states(), vec![ExportState::Failed]);
 }
 
 #[tokio::test]
@@ -490,12 +503,188 @@ async fn preview_tar_with_a_secret_is_rejected_before_upload() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let fail = Arc::new(Mutex::new(None));
     let (stores, events) = recording_stores(events, fail);
-    let error = publish_export(&request(&stores, &fixture, &NoopIndexLock, None))
+    let repo = RecordingRepo::new();
+    let error = publish_export(&request(&stores, &fixture, &NoopIndexLock, Some(&repo)))
         .await
         .unwrap_err();
     assert!(matches!(error, PublishError::Secret(_)));
     assert!(!error.to_string().contains("sk-live-very-secret"));
     assert!(events.lock().unwrap().is_empty());
+    assert_eq!(repo.states(), vec![ExportState::Failed]);
+}
+
+#[tokio::test]
+async fn public_result_secret_marks_failed_before_upload() {
+    let mut fixture = fixture(RUN, "openai", "gpt-5.5");
+    fixture.result.errors = vec!["provider rejected key sk-live-very-secret".into()];
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let fail = Arc::new(Mutex::new(None));
+    let (stores, events) = recording_stores(events, fail);
+    let repo = RecordingRepo::new();
+    let error = publish_export(&request(&stores, &fixture, &NoopIndexLock, Some(&repo)))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PublishError::Secret(_)));
+    assert!(events.lock().unwrap().is_empty());
+    assert_eq!(repo.states(), vec![ExportState::Failed]);
+}
+
+#[tokio::test]
+async fn missing_private_artifact_marks_failed_before_upload() {
+    let fixture = fixture(RUN, "openai", "gpt-5.5");
+    std::fs::remove_file(fixture.report.private_dir.join("conversation.json")).unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let fail = Arc::new(Mutex::new(None));
+    let (stores, events) = recording_stores(events, fail);
+    let repo = RecordingRepo::new();
+    let error = publish_export(&request(&stores, &fixture, &NoopIndexLock, Some(&repo)))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PublishError::InvalidExport(_)));
+    assert!(events.lock().unwrap().is_empty());
+    assert_eq!(repo.states(), vec![ExportState::Failed]);
+}
+
+#[tokio::test]
+async fn source_secret_marks_failed_before_upload() {
+    let fixture = fixture(RUN, "openai", "gpt-5.5");
+    write_tar_gz(
+        &fixture.report.private_dir.join("source.tar.gz"),
+        &[("src/leak.txt", b"token: sk-live-very-secret")],
+    );
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let fail = Arc::new(Mutex::new(None));
+    let (stores, events) = recording_stores(events, fail);
+    let repo = RecordingRepo::new();
+    let error = publish_export(&request(&stores, &fixture, &NoopIndexLock, Some(&repo)))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PublishError::Secret(_)));
+    assert!(events.lock().unwrap().is_empty());
+    assert_eq!(repo.states(), vec![ExportState::Failed]);
+}
+
+#[tokio::test]
+async fn configured_preview_max_is_enforced_before_upload() {
+    let fixture = fixture(RUN, "openai", "gpt-5.5");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let fail = Arc::new(Mutex::new(None));
+    let (stores, events) = recording_stores(events, fail);
+    let repo = RecordingRepo::new();
+    let error = publish_export(&PublishRequest {
+        stores: &stores,
+        report: &fixture.report,
+        run: &fixture.run,
+        arena: &fixture.arena,
+        result: &fixture.result,
+        preview_manifest: Some(&fixture.preview),
+        preview_max_bytes: 1,
+        locker: &NoopIndexLock,
+        repo: Some(&repo),
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(error, PublishError::Preview(_)));
+    assert!(events.lock().unwrap().is_empty());
+    assert_eq!(repo.states(), vec![ExportState::Failed]);
+}
+
+#[tokio::test]
+async fn artifact_store_failures_never_mark_uploaded() {
+    let fixture = fixture(RUN, "openai", "gpt-5.5");
+    let base = format!("arena/{RUN}/{DIR}");
+    for (kind, fail_key) in [
+        ("private", format!("{base}/source.tar.gz")),
+        ("preview", format!("{base}/preview.tar.gz")),
+        ("public", format!("{base}/result.json")),
+    ] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let public_fail = Arc::new(Mutex::new(None));
+        let private_fail = Arc::new(Mutex::new(None));
+        let preview_fail = Arc::new(Mutex::new(None));
+        match kind {
+            "private" => *private_fail.lock().unwrap() = Some(fail_key),
+            "preview" => *preview_fail.lock().unwrap() = Some(fail_key),
+            "public" => *public_fail.lock().unwrap() = Some(fail_key),
+            _ => unreachable!(),
+        }
+        let stores = recording_stores_all(events.clone(), public_fail, private_fail, preview_fail);
+        let repo = RecordingRepo::new();
+        let error = publish_export(&request(&stores, &fixture, &NoopIndexLock, Some(&repo)))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PublishError::Store(_)), "{kind}: {error}");
+        assert_eq!(
+            repo.states(),
+            vec![ExportState::Failed],
+            "{kind} failure must not mark uploaded"
+        );
+        let events = events.lock().unwrap().clone();
+        assert!(
+            !events.contains(&format!("preview:{base}/preview.json")),
+            "{kind}: preview marker must not be uploaded"
+        );
+        assert!(
+            !events.contains(&format!("public:{INDEX_KEY}")),
+            "{kind}: index must not be written"
+        );
+    }
+}
+
+#[tokio::test]
+async fn corrupt_index_rebuild_includes_all_existing_results() {
+    let first = fixture(RUN, "openai", "gpt-5.5");
+    let second = fixture(
+        "website_2026-12-01T13-00-00-000Z",
+        "anthropic",
+        "claude-sonnet-4-5",
+    );
+    let stores = ArenaStores::in_memory();
+    publish_export(&request(&stores, &first, &NoopIndexLock, None))
+        .await
+        .unwrap();
+    stores
+        .public
+        .put(INDEX_KEY, b"corrupt".to_vec(), Some("application/json"))
+        .await
+        .unwrap();
+
+    let report = publish_export(&request(&stores, &second, &NoopIndexLock, None))
+        .await
+        .unwrap();
+    assert_eq!(report.index_runs, 2);
+
+    let index: IndexV2 =
+        serde_json::from_slice(&stores.public.get(INDEX_KEY).await.unwrap().unwrap()).unwrap();
+    assert_eq!(index.runs.len(), 2);
+    let scenario_ts: Vec<&str> = index
+        .runs
+        .iter()
+        .map(|run| run.scenario_ts.as_str())
+        .collect();
+    assert_eq!(
+        scenario_ts,
+        vec![
+            "website_2026-12-01T13-00-00-000Z",
+            "website_2026-12-01T12-00-00-000Z"
+        ]
+    );
+    assert_eq!(
+        index
+            .runs
+            .iter()
+            .find(|run| run.scenario_ts == RUN)
+            .unwrap()
+            .models[0]
+            .dir
+            .as_deref(),
+        Some(DIR)
+    );
+
+    let stats: ArenaStatsV2 =
+        serde_json::from_slice(&stores.public.get(STATS_KEY).await.unwrap().unwrap()).unwrap();
+    assert_eq!(stats.cost.len(), 2);
+    assert!(stats.cost.iter().all(|entry| entry.runs == 1));
 }
 
 #[tokio::test]
@@ -588,6 +777,13 @@ async fn index_merge_preserves_other_runs_and_replaces_the_same_dir() {
         index.runs[0].scenario_ts, "website_2026-12-01T13-00-00-000Z",
         "newest run sorts first"
     );
+    index
+        .runs
+        .iter_mut()
+        .find(|run| run.scenario_ts == RUN)
+        .unwrap()
+        .models[0]
+        .judge_score = Some(0.8);
 
     let mut updated = first.result.clone();
     updated.duration_ms = 1;
@@ -603,6 +799,7 @@ async fn index_merge_preserves_other_runs_and_replaces_the_same_dir() {
     assert_eq!(first_run.models.len(), 1, "same dir replaces one entry");
     assert_eq!(first_run.models[0].duration_ms, Some(1));
     assert_eq!(first_run.models[0].cost, Some(9.99));
+    assert_eq!(first_run.models[0].judge_score, Some(0.8));
     let second_run = index
         .runs
         .iter()
@@ -612,6 +809,33 @@ async fn index_merge_preserves_other_runs_and_replaces_the_same_dir() {
         second_run.models[0].dir.as_deref(),
         Some("anthropic/claude-sonnet-4-5")
     );
+}
+
+#[test]
+fn stats_key_cost_and_tps_by_model_id_not_display_name() {
+    let fixture = fixture(RUN, "openai", "gpt-5.5");
+    let mut alpha = fixture.result.clone();
+    alpha.model = "shared-name".into();
+    alpha.model_id = "alpha".into();
+    let mut beta = fixture.result.clone();
+    beta.model = "shared-name".into();
+    beta.model_id = "beta".into();
+
+    let stats = stats_from_results(&[alpha, beta], "t");
+    assert_eq!(stats.cost.len(), 2, "different model ids must not merge");
+    assert_eq!(stats.tps.len(), 2);
+    let cost_models: Vec<&str> = stats
+        .cost
+        .iter()
+        .map(|entry| entry.model.as_str())
+        .collect();
+    assert_eq!(cost_models, ["shared-name", "shared-name"]);
+    let tps_ids: Vec<&str> = stats
+        .tps
+        .iter()
+        .map(|entry| entry.model_id.as_str())
+        .collect();
+    assert_eq!(tps_ids, ["alpha", "beta"]);
 }
 
 #[tokio::test]
@@ -669,6 +893,7 @@ async fn corrupt_or_missing_index_is_repaired_from_public_results() {
         arena: &fixture.arena,
         result: &fixture.result,
         preview_manifest: Some(&fixture.preview),
+        preview_max_bytes: DEFAULT_PREVIEW_MAX_BYTES,
         locker: &NoopIndexLock,
         repo: None,
     })
@@ -690,6 +915,7 @@ async fn corrupt_or_missing_index_is_repaired_from_public_results() {
         arena: &fixture.arena,
         result: &fixture.result,
         preview_manifest: Some(&fixture.preview),
+        preview_max_bytes: DEFAULT_PREVIEW_MAX_BYTES,
         locker: &NoopIndexLock,
         repo: None,
     })
@@ -776,6 +1002,71 @@ async fn reindex_rebuilds_index_and_stats_without_deleting_unknown_objects() {
     assert_eq!(again.skipped, vec![corrupt_result.to_string()]);
     assert_eq!(again.index_runs, before.0);
     assert_eq!(again.stats_models, before.1);
+}
+
+#[tokio::test]
+async fn reindex_preserves_sync_metadata_and_judge_scores() {
+    let fixture = fixture(RUN, "openai", "gpt-5.5");
+    let stores = ArenaStores::in_memory();
+    publish_export(&request(&stores, &fixture, &NoopIndexLock, None))
+        .await
+        .unwrap();
+
+    let mut index: IndexV2 =
+        serde_json::from_slice(&stores.public.get(INDEX_KEY).await.unwrap().unwrap()).unwrap();
+    index.runs[0].synced_at = Some("2026-12-01T12:20:00.000Z".into());
+    index.runs[0].stale = Some(false);
+    index.runs[0].sync_attempts = Some(3);
+    index.runs[0].sync_error = Some("previous retry".into());
+    index.runs[0].models[0].judge_score = Some(0.75);
+    stores
+        .public
+        .put(
+            INDEX_KEY,
+            serde_json::to_vec(&index).unwrap(),
+            Some("application/json"),
+        )
+        .await
+        .unwrap();
+
+    reindex_public(&stores, &NoopIndexLock).await.unwrap();
+    let rebuilt: IndexV2 =
+        serde_json::from_slice(&stores.public.get(INDEX_KEY).await.unwrap().unwrap()).unwrap();
+    let run = &rebuilt.runs[0];
+    assert_eq!(run.synced_at.as_deref(), Some("2026-12-01T12:20:00.000Z"));
+    assert_eq!(run.stale, Some(false));
+    assert_eq!(run.sync_attempts, Some(3));
+    assert_eq!(run.sync_error.as_deref(), Some("previous retry"));
+    assert_eq!(run.task_prompt.as_deref(), Some("Build a website."));
+    assert_eq!(run.models[0].judge_score, Some(0.75));
+}
+
+#[tokio::test]
+async fn reindex_refuses_to_erase_a_non_empty_index_without_force() {
+    let fixture = fixture(RUN, "openai", "gpt-5.5");
+    let stores = ArenaStores::in_memory();
+    publish_export(&request(&stores, &fixture, &NoopIndexLock, None))
+        .await
+        .unwrap();
+    let before = stores.public.get(INDEX_KEY).await.unwrap().unwrap();
+    let result_key = format!("arena/{RUN}/{DIR}/result.json");
+    stores.public.delete(&result_key).await.unwrap();
+
+    let error = reindex_public(&stores, &NoopIndexLock).await.unwrap_err();
+    assert!(matches!(error, PublishError::Refused(_)));
+    assert_eq!(
+        stores.public.get(INDEX_KEY).await.unwrap(),
+        Some(before),
+        "a refused reindex must not overwrite the index"
+    );
+
+    let report = reindex_public_with_force(&stores, &NoopIndexLock, true)
+        .await
+        .unwrap();
+    assert_eq!(report.result_count, 0);
+    let index: IndexV2 =
+        serde_json::from_slice(&stores.public.get(INDEX_KEY).await.unwrap().unwrap()).unwrap();
+    assert!(index.runs.is_empty());
 }
 
 #[tokio::test]

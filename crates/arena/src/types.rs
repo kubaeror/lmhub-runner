@@ -683,6 +683,8 @@ pub struct IndexModelV2 {
     pub cost: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Written by the judge only; publication/reindex preserve an existing
+    /// value when a new result has no score.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub judge_score: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
