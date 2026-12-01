@@ -64,7 +64,7 @@ const PRIVATE_FILES: &[(&str, &str)] = &[
 /// The result type has no source/log fields by construction; this is a second
 /// line of defence against a redaction regression that leaves a private path
 /// in an error string.
-const FORBIDDEN_RESULT_SUBSTRINGS: &[&str] = &[
+pub(crate) const FORBIDDEN_RESULT_SUBSTRINGS: &[&str] = &[
     "lmhub-arena-private",
     "source.tar.gz",
     "artifact-manifest.json",

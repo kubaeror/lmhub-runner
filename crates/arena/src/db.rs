@@ -350,6 +350,26 @@ impl ArenaRepository {
         &self.pool
     }
 
+    /// Cheap liveness probe for `/api/health`.
+    ///
+    /// `SELECT 1` goes through the pool, so a dead database or an exhausted
+    /// pool surfaces here instead of at the next request handler.
+    pub async fn ping(&self) -> Result<(), DbError> {
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Number of runs waiting for a dispatcher.
+    ///
+    /// The queue dispatcher is a later slice; the API only reports the depth so
+    /// operators can see a growing queue when no dispatcher is running.
+    pub async fn queue_depth(&self) -> Result<u64, DbError> {
+        let depth: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE status = 'queued'")
+            .fetch_one(&self.pool)
+            .await?;
+        u64::try_from(depth).map_err(|_| DbError::InvalidRow("queue depth"))
+    }
+
     /// Create an arena and all of its runs in one transaction.
     ///
     /// Export ids are generated from the task id plus the current millisecond.

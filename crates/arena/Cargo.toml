@@ -8,6 +8,8 @@ description = "Arena backend/worker foundation for lmhub-runner"
 [dependencies]
 lmhub-core = { workspace = true }
 lmhub-agent = { workspace = true }
+lmhub-modelsdev = { workspace = true }
+lmhub-providers = { workspace = true }
 lmhub-sandbox = { workspace = true }
 
 # Internal LLM proxy (Unix-socket HTTP/1) and the worker-side RemoteProvider.
@@ -26,6 +28,7 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 clap = { workspace = true }
@@ -55,6 +58,3 @@ libc = "0.2"
 # HTTP/file resolution is disabled: the mirror has no external references.
 jsonschema = { version = "0.64", default-features = false }
 tempfile = "3"
-# Captures the proxy's tracing output so the no-token-in-logs test can assert
-# on exactly what production writes.
-tracing-subscriber = { workspace = true }

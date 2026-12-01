@@ -2236,6 +2236,8 @@ dependencies = [
  "libc",
  "lmhub-agent",
  "lmhub-core",
+ "lmhub-modelsdev",
+ "lmhub-providers",
  "lmhub-sandbox",
  "reqwest",
  "rust_decimal",

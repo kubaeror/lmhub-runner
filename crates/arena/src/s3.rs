@@ -43,6 +43,14 @@ pub trait ArenaStore: Send + Sync {
 
     /// List keys below `prefix`, sorted lexicographically.
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, StoreError>;
+
+    /// Cheap bucket liveness probe used by `/api/health`.
+    ///
+    /// The default walks the listing API; production S3 overrides it with a
+    /// `HeadBucket` call so health never paginates a large bucket.
+    async fn health(&self) -> Result<(), StoreError> {
+        self.list_prefix(PUBLIC_PREFIX).await.map(|_| ())
+    }
 }
 
 /// The three stores wired from configuration.
@@ -268,6 +276,22 @@ impl ArenaStore for S3Store {
         }
         keys.sort();
         Ok(keys)
+    }
+
+    /// `HeadBucket` is the only S3 call that tests the endpoint, credentials
+    /// and bucket without reading or listing anything.
+    async fn health(&self) -> Result<(), StoreError> {
+        self.client
+            .head_bucket()
+            .bucket(&self.bucket)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|err| StoreError::Backend {
+                operation: "head_bucket",
+                key: self.bucket.clone(),
+                message: err.to_string(),
+            })
     }
 }
 

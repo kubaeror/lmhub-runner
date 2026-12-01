@@ -67,6 +67,19 @@ pub enum ArenaStatus {
     Cancelled,
 }
 
+impl ArenaStatus {
+    /// Stable snake_case wire name, also used by CLI output.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Finished => "finished",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 /// Admin lifecycle of a single run (one model × task).
 ///
 /// This is **not** the public result status; see [`AgentStatus`].
@@ -79,6 +92,20 @@ pub enum RunStatus {
     Finished,
     Failed,
     Cancelled,
+}
+
+impl RunStatus {
+    /// Stable snake_case wire name, also used by CLI output.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Finished => "finished",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
 }
 
 /// Terminal agent result, published as `status`/`agentStatus`.
@@ -114,6 +141,19 @@ pub enum BuildStatus {
     InstallFailed,
     BuildFailed,
     Timeout,
+}
+
+impl BuildStatus {
+    /// Stable snake_case wire name, also used by CLI output.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotRun => "not_run",
+            Self::Success => "success",
+            Self::InstallFailed => "install_failed",
+            Self::BuildFailed => "build_failed",
+            Self::Timeout => "timeout",
+        }
+    }
 }
 
 /// Outcome of preview packaging. Preview failures never change `success`.

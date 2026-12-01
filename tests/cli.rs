@@ -47,10 +47,32 @@ fn create_help_documents_optional_name() {
 }
 
 #[test]
-fn unimplemented_commands_exit_nonzero_with_a_clear_error() {
-    let output = binary().args(["arena", "reindex"]).output().unwrap();
+fn api_commands_exit_nonzero_without_configuration() {
+    let output = binary()
+        .args(["arena", "reindex"])
+        .env_remove("ARENA_URL")
+        .env_remove("ARENA_TOKEN")
+        .output()
+        .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("not implemented"), "{stderr}");
+    assert!(stderr.contains("ARENA_URL"), "{stderr}");
+    assert!(stderr.contains("arena client"), "{stderr}");
+}
+
+#[test]
+fn export_exits_nonzero_instead_of_pretending_to_succeed() {
+    let output = binary()
+        .args(["arena", "export", "abc"])
+        .env_remove("ARENA_URL")
+        .env_remove("ARENA_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not available over the HTTP API"),
+        "{stderr}"
+    );
     assert!(stderr.contains("reindex"), "{stderr}");
 }
