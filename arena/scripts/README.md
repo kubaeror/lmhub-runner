@@ -35,15 +35,19 @@ node preview-screenshot.cjs <out-dir> <desktop.png> <mobile.png>
 
 ## Offline pnpm store
 
-Workers run with `--network none`, so `/work/.pnpm-store` must be seeded by the
-backend image before a run (`docker/backend.Dockerfile`, Task 2.3). `build.rs`
-creates/owns the directory for local runs and always invokes:
+Workers run with `--network none`, so `/work/.pnpm-store` **and the pnpm
+metadata cache under `/work/.home/.cache/pnpm`** must be seeded by the backend
+image before a run (`docker/backend.Dockerfile`, Task 2.3). `build.rs`
+creates/owns the store directory for local runs and always invokes:
 
 ```bash
-pnpm install --offline --frozen-lockfile --store-dir /work/.pnpm-store
+pnpm install --offline --no-frozen-lockfile --store-dir /work/.pnpm-store
 pnpm build
 ```
 
-with `COREPACK_ENABLE_PROJECT_SPEC=0` and the pinned
-`NPM_CONFIG_REGISTRY=https://registry.npmjs.org/`. A missing package in the
-store is reported as `install_failed`; it is never fetched at run time.
+with `HOME=/work/.home`, `TMPDIR=/work/tmp`, `COREPACK_ENABLE_PROJECT_SPEC=0`
+and the pinned `NPM_CONFIG_REGISTRY=https://registry.npmjs.org/`. The explicit
+`--no-frozen-lockfile` is needed because the arena workspace has no lockfile
+and `CI=1` otherwise expects one. A missing package (or missing metadata) in
+the seeded cache is reported as `install_failed`; it is never fetched at run
+time.

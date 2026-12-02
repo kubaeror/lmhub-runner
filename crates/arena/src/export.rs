@@ -35,7 +35,7 @@ use lmhub_core::stats::StatisticsDocument;
 use lmhub_core::{now_ts, ModelInfo, Role, RunEvent};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
@@ -231,6 +231,8 @@ pub enum PreviewError {
     NodeModules(String),
     #[error("server code {0:?} is not allowed in a preview")]
     ServerCode(String),
+    #[error("unsupported preview file {0:?} (not compiled static output)")]
+    UnsupportedFile(String),
     #[error("symlink/special entry {0:?} is not allowed in a preview")]
     SpecialEntry(String),
     #[error("preview exceeds {max_bytes} bytes (at least {total_bytes})")]
@@ -666,19 +668,75 @@ pub fn source_tree_sha256(workspace: &Path) -> Result<String, ExportError> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Entries that never belong in a public preview: source maps, unbuilt source,
-/// env files and dependency trees.
-pub fn preview_entry_is_private(relative: &str) -> bool {
+/// Extensions allowed in a compiled static preview.
+///
+/// This is an allowlist, not a denylist: a source `.md`, an arbitrary
+/// `.txt`, or any unknown extension is rejected. `.js`/`.mjs`/`.cjs` remain
+/// allowed for Next.js client chunks and RSC payloads, but
+/// [`preview_entry_is_server_code`] runs first so server bundles are never
+/// treated as static output. Next.js 16/Turbopack emits RSC payloads as
+/// `.txt`; those are allowed only when they are a route's `index.txt`, a
+/// `__next.*` internal, or a sibling of the route's `.html` file.
+pub const PREVIEW_ALLOWED_EXTENSIONS: &[&str] = &[
+    "html",
+    "htm",
+    "css",
+    "js",
+    "mjs",
+    "cjs",
+    "json",
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "webp",
+    "avif",
+    "svg",
+    "ico",
+    "woff",
+    "woff2",
+    "ttf",
+    "otf",
+    "eot",
+    "wasm",
+    "webmanifest",
+];
+
+/// True only for a file that may appear in the display-readable preview.
+///
+/// `txt` handling is context-sensitive: `robots.txt` is always allowed, while
+/// other text payloads must be recognizably Next.js output (see
+/// [`preview_entry_error_with_files`]). Callers that only have a single path
+/// should prefer that function with the archive/workspace file set.
+pub fn preview_entry_is_allowed(relative: &str) -> bool {
+    preview_entry_is_allowed_with_files(relative, &HashSet::new())
+}
+
+fn preview_entry_is_allowed_with_files(relative: &str, files: &HashSet<String>) -> bool {
     let file_name = relative.rsplit('/').next().unwrap_or(relative);
     let lower = file_name.to_ascii_lowercase();
-    lower.ends_with(".map")
-        || lower.ends_with(".ts")
-        || lower.ends_with(".tsx")
-        || lower.ends_with(".jsx")
-        || file_name.starts_with(".env")
-        || relative
-            .split('/')
-            .any(|component| component == "node_modules")
+    if lower == "robots.txt" {
+        return true;
+    }
+    let Some((stem, extension)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    let extension = extension.to_ascii_lowercase();
+    if stem.is_empty() || extension.is_empty() {
+        return false;
+    }
+    if extension == "txt" {
+        if lower.starts_with("__next.") {
+            return true;
+        }
+        // Next.js emits a route's RSC payload alongside its HTML file, e.g.
+        // `about.html` + `about.txt` or `about/index.html` + `about/index.txt`.
+        let sibling = format!("{stem}.html");
+        let prefix = relative.strip_suffix(file_name).unwrap_or("");
+        let relative_sibling = format!("{prefix}{sibling}");
+        return files.contains(&relative_sibling) || files.contains(&format!("{stem}.htm"));
+    }
+    PREVIEW_ALLOWED_EXTENSIONS.contains(&extension.as_str())
 }
 
 /// Server bundles (`.next/server`, middleware, server entry points) are not
@@ -693,6 +751,48 @@ pub fn preview_entry_is_server_code(relative: &str) -> bool {
         return true;
     }
     lower.starts_with("server/") && lower.ends_with(".js")
+}
+
+/// Reject a preview file entry with the most specific reason.
+///
+/// Order matters: source maps and unbuilt source get their dedicated errors,
+/// server bundles are rejected before the generic extension allowlist, and
+/// only then does an unknown extension become [`PreviewError::UnsupportedFile`].
+pub fn preview_entry_error(relative: &str) -> Option<PreviewError> {
+    preview_entry_error_with_files(relative, &HashSet::new())
+}
+
+/// Context-aware variant used by the tar validator and the workspace walker.
+/// `files` contains every file path in the bundle so Next.js `.txt` RSC
+/// payloads can be matched to their sibling `.html` route.
+pub fn preview_entry_error_with_files(
+    relative: &str,
+    files: &HashSet<String>,
+) -> Option<PreviewError> {
+    let file_name = relative.rsplit('/').next().unwrap_or(relative);
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".map") {
+        return Some(PreviewError::SourceMap(file_name.to_string()));
+    }
+    if lower.ends_with(".ts") || lower.ends_with(".tsx") || lower.ends_with(".jsx") {
+        return Some(PreviewError::SourceFile(file_name.to_string()));
+    }
+    if file_name.starts_with(".env") {
+        return Some(PreviewError::EnvFile(file_name.to_string()));
+    }
+    if relative
+        .split('/')
+        .any(|component| component == "node_modules")
+    {
+        return Some(PreviewError::NodeModules(file_name.to_string()));
+    }
+    if preview_entry_is_server_code(relative) {
+        return Some(PreviewError::ServerCode(file_name.to_string()));
+    }
+    if !preview_entry_is_allowed_with_files(relative, files) {
+        return Some(PreviewError::UnsupportedFile(file_name.to_string()));
+    }
+    None
 }
 
 /// Validate a preview-relative path and return its `/`-separated form.
@@ -723,6 +823,7 @@ pub fn validate_preview_tar(
         .entries()
         .map_err(|e| PreviewError::Invalid(e.to_string()))?;
     let mut names = Vec::new();
+    let mut file_names = Vec::new();
     let mut total_bytes = 0u64;
 
     for entry in entries {
@@ -732,30 +833,6 @@ pub fn validate_preview_tar(
             .map_err(|e| PreviewError::Invalid(e.to_string()))?
             .to_path_buf();
         let name = validate_preview_path(&path)?;
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let lower = file_name.to_ascii_lowercase();
-        if lower.ends_with(".map") {
-            return Err(PreviewError::SourceMap(name));
-        }
-        if lower.ends_with(".ts") || lower.ends_with(".tsx") || lower.ends_with(".jsx") {
-            return Err(PreviewError::SourceFile(name));
-        }
-        if file_name.starts_with(".env") {
-            return Err(PreviewError::EnvFile(name));
-        }
-        if path
-            .components()
-            .any(|component| component.as_os_str() == "node_modules")
-        {
-            return Err(PreviewError::NodeModules(name));
-        }
-        if preview_entry_is_server_code(&name) {
-            return Err(PreviewError::ServerCode(name));
-        }
-
         let entry_type = entry.header().entry_type();
         if entry_type.is_symlink()
             || entry_type.is_hard_link()
@@ -763,23 +840,41 @@ pub fn validate_preview_tar(
         {
             return Err(PreviewError::SpecialEntry(name));
         }
-        if entry_type.is_file() {
-            let remaining = max_bytes.saturating_sub(total_bytes);
-            let mut limited = (&mut entry).take(remaining.saturating_add(1));
-            let copied = std::io::copy(&mut limited, &mut std::io::sink())
-                .map_err(|e| PreviewError::Io(e.to_string()))?;
-            total_bytes = total_bytes.saturating_add(copied);
-            if total_bytes > max_bytes {
-                return Err(PreviewError::TooLarge {
-                    total_bytes,
-                    max_bytes,
-                });
+        if entry_type.is_dir() {
+            // Directories carry no content; the component check still refuses
+            // a bundled dependency tree even when it has no file entries.
+            if path
+                .components()
+                .any(|component| component.as_os_str() == "node_modules")
+            {
+                return Err(PreviewError::NodeModules(name));
             }
+            names.push(name);
+            continue;
+        }
+        file_names.push(name.clone());
+
+        let remaining = max_bytes.saturating_sub(total_bytes);
+        let mut limited = (&mut entry).take(remaining.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut std::io::sink())
+            .map_err(|e| PreviewError::Io(e.to_string()))?;
+        total_bytes = total_bytes.saturating_add(copied);
+        if total_bytes > max_bytes {
+            return Err(PreviewError::TooLarge {
+                total_bytes,
+                max_bytes,
+            });
         }
         names.push(name);
     }
 
     names.sort();
+    let files: HashSet<String> = names.iter().cloned().collect();
+    for name in &file_names {
+        if let Some(error) = preview_entry_error_with_files(name, &files) {
+            return Err(error);
+        }
+    }
     Ok(PreviewValidation {
         entries: names,
         total_bytes,
@@ -1443,6 +1538,47 @@ mod tests {
             validate_preview_tar(&source, DEFAULT_PREVIEW_MAX_BYTES),
             Err(PreviewError::SourceFile(_))
         ));
+
+        for name in ["README.md", "source.txt"] {
+            let unsupported = dir.path().join("unsupported.tar");
+            write_tar(&unsupported, &[(name, b"private source")]);
+            assert!(
+                matches!(
+                    validate_preview_tar(&unsupported, DEFAULT_PREVIEW_MAX_BYTES),
+                    Err(PreviewError::UnsupportedFile(_))
+                ),
+                "{name} must be rejected by the compiled-output allowlist"
+            );
+        }
+        let robots = dir.path().join("robots.tar");
+        write_tar(&robots, &[("robots.txt", b"User-agent: *")]);
+        validate_preview_tar(&robots, DEFAULT_PREVIEW_MAX_BYTES).unwrap();
+
+        let rsc = dir.path().join("rsc.tar");
+        write_tar(
+            &rsc,
+            &[
+                ("index.html", b"<html></html>"),
+                ("index.txt", b"rsc"),
+                ("404.html", b"<html></html>"),
+                ("_not-found.html", b"<html></html>"),
+                ("_not-found.txt", b"rsc"),
+                ("_not-found/__next._full.txt", b"rsc"),
+                ("_not-found/__next._tree.txt", b"rsc"),
+                ("__next._full.txt", b"rsc"),
+                ("__next._tree.txt", b"rsc"),
+                ("__next.__PAGE__.txt", b"rsc"),
+                ("_next/static/chunks/app.js", b"js"),
+            ],
+        );
+        validate_preview_tar(&rsc, DEFAULT_PREVIEW_MAX_BYTES).unwrap();
+
+        let server = dir.path().join("server-source.tar");
+        write_tar(&server, &[("_next/server/app/page.js", b"server")]);
+        assert!(matches!(
+            validate_preview_tar(&server, DEFAULT_PREVIEW_MAX_BYTES),
+            Err(PreviewError::ServerCode(_))
+        ));
     }
 
     #[test]
@@ -1664,6 +1800,7 @@ mod tests {
                 command_timeout_secs: 10,
                 build_timeout_secs: 600,
                 screenshot_timeout_secs: 120,
+                work_max_bytes: 5 * 1024 * 1024 * 1024,
             },
             sandbox: crate::types::RunSpecSandbox {
                 allowed_commands: vec!["node".into()],

@@ -8,8 +8,7 @@
 //! prompt that produced it.
 //!
 //! Prompts must never contain a semver range. [`TaskSpec::validate`] rejects
-//! ranges at load time; the offline store and lockfile are built from the
-//! same exact pins.
+//! ranges at load time; the offline store is seeded from the same exact pins.
 
 use crate::types::{TaskSpec, TaskSpecError};
 use sha2::{Digest, Sha256};
@@ -196,6 +195,8 @@ mod tests {
         assert!(task.prompt.contains("out/index.html"));
         assert!(task.prompt.contains("empty"));
         assert!(task.prompt.contains("pnpm only"));
+        assert!(task.prompt.contains("Do not run `pnpm install`"));
+        assert!(task.prompt.contains("installed offline by the harness"));
         assert!(task.prompt.contains("No external fonts"));
         assert!(task.prompt.contains("API routes"));
         assert!(task.prompt.contains("middleware"));
@@ -257,11 +258,11 @@ mod tests {
         // public benchmark hash, so update these together with the version.
         assert_eq!(
             a.prompt_sha256,
-            "d24a8c422540fad3707662c4a78456bc13863230eb48f91c340a2264f8cb1468"
+            "67661bd67f0b240478593a2d715c79a292bf5a5e98b35afa8dc48963592719a6"
         );
         assert_eq!(
             c.prompt_sha256,
-            "f836e6c642f2790474a3cc551c73a03f2623482b8be1f233ab7b9169dc4e84d8"
+            "931e755b0c93a82526fcd7f448a9d327ee5791899d926dd86ad007ccba99d943"
         );
     }
 

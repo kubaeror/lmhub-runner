@@ -53,8 +53,9 @@ pub struct Totals {
     pub runs: u64,
     pub finished: u64,
     pub failed: u64,
-    /// Sum of known run costs. `null` when no run reports a cost; never a
-    /// fabricated zero for an entirely unknown arena.
+    /// Sum of the finished runs' known costs. `null` when no run has a known
+    /// cost **or** when any finished run's cost is unknown; never a partial
+    /// sum and never a fabricated zero.
     pub cost_usd: Option<f64>,
 }
 
@@ -234,13 +235,44 @@ pub async fn health(
         state.stores.preview.health(),
     );
     let llm_socket = llm_socket_ok(&state.config.llm_socket).await;
+    let disk = state.disk.usage();
+    let disk_ok = disk
+        .as_ref()
+        .map(|usage| !usage.is_over(state.disk_warn_percent))
+        .unwrap_or(false);
+    if let Ok(usage) = &disk {
+        if usage.is_over(state.disk_warn_percent) {
+            tracing::warn!(
+                used_percent = usage.used_percent(),
+                warn_percent = state.disk_warn_percent,
+                total_bytes = usage.total_bytes,
+                available_bytes = usage.available_bytes,
+                "arena host disk is above its warning threshold"
+            );
+        }
+    }
     let healthy = database.is_ok()
         && queue_depth.is_ok()
         && public_store.is_ok()
         && private_store.is_ok()
         && preview_store.is_ok()
-        && llm_socket;
+        && llm_socket
+        && disk_ok;
     let status = if healthy { "ok" } else { "unhealthy" };
+    let disk_check = match &disk {
+        Ok(usage) => serde_json::json!({
+            "ok": disk_ok,
+            "usedPercent": usage.used_percent(),
+            "totalBytes": usage.total_bytes,
+            "availableBytes": usage.available_bytes,
+            "warnPercent": state.disk_warn_percent,
+        }),
+        Err(error) => serde_json::json!({
+            "ok": false,
+            "warnPercent": state.disk_warn_percent,
+            "error": error,
+        }),
+    };
     let body = serde_json::json!({
         "status": status,
         "startedAt": crate::db::format_timestamp(state.started_at)
@@ -255,6 +287,7 @@ pub async fn health(
             "privateStore": { "ok": private_store.is_ok() },
             "previewStore": { "ok": preview_store.is_ok() },
             "llmSocket": { "ok": llm_socket },
+            "disk": disk_check,
         }
     });
     let code = if healthy {
@@ -647,11 +680,29 @@ async fn cancel_arena_inner(
     rid: &RequestId,
 ) -> Result<Response, ApiError> {
     let arena_id = parse_uuid(id, "arena id")?;
+    // Capture which runs need side effects before the DB transition hides
+    // their active state. Terminal runs are deliberately excluded.
+    let before = state
+        .repo
+        .runs_for_arena(arena_id)
+        .await
+        .map_err(map_db_error)?;
+    let active_run_ids: Vec<String> = before
+        .iter()
+        .filter(|run| {
+            matches!(
+                run.status,
+                RunStatus::Queued | RunStatus::Starting | RunStatus::Running
+            )
+        })
+        .map(|run| run.id.clone())
+        .collect();
     let arena = state
         .repo
         .cancel_arena(arena_id)
         .await
         .map_err(map_db_error)?;
+    let cancellation = state.canceller.cancel_runs(arena_id, &active_run_ids).await;
     let runs = state
         .repo
         .runs_for_arena(arena_id)
@@ -673,6 +724,23 @@ async fn cancel_arena_inner(
             arena_id: Some(arena.id.clone()),
         });
     }
+    if let Err(error) = cancellation {
+        tracing::error!(
+            request_id = %rid.0,
+            %arena_id,
+            error = %lmhub_core::redact::scrub(&error),
+            "arena cancelled in the database but container/proxy cancellation failed"
+        );
+        return Err(ApiError::docker_unavailable(
+            "arena was cancelled but an active run could not be stopped; retry cancel",
+        ));
+    }
+    tracing::info!(
+        request_id = %rid.0,
+        %arena_id,
+        active_runs = active_run_ids.len(),
+        "arena cancelled and active runs stopped"
+    );
     Ok(json(
         StatusCode::OK,
         CancelArenaResponse {
@@ -812,8 +880,10 @@ async fn get_run_inner(state: &ApiState, id: &str, rid: &RequestId) -> Result<Re
         .map_err(map_store_error)?;
     let result = match bytes {
         Some(bytes) => match serde_json::from_slice::<ResultV2>(&bytes) {
-            Ok(result) => {
-                if result_is_publicly_safe(&result) {
+            Ok(mut result) => {
+                // Historical objects may predate publication-time scrubbing.
+                crate::publish::scrub_public_result(&mut result);
+                if crate::publish::result_is_publicly_safe(&result) {
                     Some(result)
                 } else {
                     tracing::warn!(
@@ -1062,17 +1132,6 @@ fn duration_ms(run: &Run) -> Option<u64> {
             .saturating_add(run.build_ms.unwrap_or(0))
             .saturating_add(run.screenshot_ms.unwrap_or(0)),
     )
-}
-
-/// Second line of defence for a bucket that was written outside the publisher:
-/// a result document containing a private marker is never returned.
-fn result_is_publicly_safe(result: &ResultV2) -> bool {
-    let Ok(text) = serde_json::to_string(result) else {
-        return false;
-    };
-    !crate::publish::FORBIDDEN_RESULT_SUBSTRINGS
-        .iter()
-        .any(|marker| text.contains(marker))
 }
 
 fn tool_calls_failed(stats: Option<&Value>) -> Option<u64> {
@@ -1530,12 +1589,17 @@ mod tests {
     }
 
     #[test]
-    fn public_results_with_private_markers_are_refused() {
+    fn public_results_with_private_markers_are_scrubbed_for_display() {
         let mut result: ResultV2 =
             serde_json::from_str(include_str!("../../tests/fixtures/result.json")).unwrap();
-        assert!(result_is_publicly_safe(&result));
-        result.errors.push("/work/artifacts/statistics.json".into());
-        assert!(!result_is_publicly_safe(&result));
+        assert!(crate::publish::result_is_publicly_safe(&result));
+        result
+            .errors
+            .push("/work/artifacts/build.log: permission denied".into());
+        assert!(!crate::publish::result_is_publicly_safe(&result));
+        crate::publish::scrub_public_result(&mut result);
+        assert!(crate::publish::result_is_publicly_safe(&result));
+        assert!(result.errors[0].contains("[private]"));
     }
 
     #[test]

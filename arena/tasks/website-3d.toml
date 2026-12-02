@@ -2,7 +2,7 @@
 #
 # Never use a range here: every value becomes part of the public prompt and
 # therefore part of `prompt_sha256`. Bumping a version requires the offline
-# store, the lockfile and the published prompt hash to move together.
+# store and the published prompt hash to move together.
 id = "website-3d"
 version = 1
 build_command = ["pnpm", "build"]

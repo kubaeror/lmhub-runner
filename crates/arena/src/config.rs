@@ -26,12 +26,16 @@ pub const DEFAULT_MINIO_PRIVATE_BUCKET: &str = "lmhub-arena-private";
 pub const DEFAULT_MINIO_PREVIEW_BUCKET: &str = "lmhub-arena-preview";
 pub const DEFAULT_LLM_SOCKET: &str = "/run/arena/llm.sock";
 pub const DEFAULT_LLM_SOCKET_VOLUME: &str = "arena-llm-sock";
+/// Local export/download directory used by queue recovery and cancellation.
+pub const DEFAULT_EXPORT_ROOT: &str = ".arena-exports";
 pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 2;
 pub const MAX_CONCURRENT_RUNS_CAP: usize = 64;
 pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 900;
 pub const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_SOURCE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_PREVIEW_MAX_BYTES: u64 = 200 * 1024 * 1024;
+/// Per-run `/work` soft cap from the plan: 5 GiB, kill on exceed.
+pub const DEFAULT_WORK_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const DEFAULT_RETENTION_PRIVATE_DAYS: u32 = 30;
 pub const DEFAULT_RETENTION_PREVIEW_DAYS: u32 = 14;
 
@@ -117,11 +121,15 @@ pub struct ArenaConfig {
     pub worker_image: Option<String>,
     pub llm_socket: PathBuf,
     pub llm_socket_volume: String,
+    /// Local directory for recovered/downloaded worker exports.
+    pub export_root: PathBuf,
     pub max_concurrent_runs: usize,
     pub run_timeout_secs: u64,
     pub build_timeout_secs: u64,
     pub source_max_bytes: u64,
     pub preview_max_bytes: u64,
+    /// Per-run `/work` soft cap; the worker cancels a run that exceeds it.
+    pub work_max_bytes: u64,
     pub retention_private_days: u32,
     pub retention_preview_days: u32,
     pub webhook_secret: Option<SecretString>,
@@ -242,11 +250,15 @@ impl ArenaConfig {
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_LLM_SOCKET)),
             llm_socket_volume: get("ARENA_LLM_SOCKET_VOLUME")
                 .unwrap_or_else(|| DEFAULT_LLM_SOCKET_VOLUME.to_string()),
+            export_root: get("ARENA_EXPORT_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_EXPORT_ROOT)),
             max_concurrent_runs,
             run_timeout_secs: get_u64("RUN_TIMEOUT_SECS", DEFAULT_RUN_TIMEOUT_SECS),
             build_timeout_secs: get_u64("BUILD_TIMEOUT_SECS", DEFAULT_BUILD_TIMEOUT_SECS),
             source_max_bytes: get_u64("SOURCE_MAX_BYTES", DEFAULT_SOURCE_MAX_BYTES),
             preview_max_bytes: get_u64("PREVIEW_MAX_BYTES", DEFAULT_PREVIEW_MAX_BYTES),
+            work_max_bytes: get_u64("WORK_MAX_BYTES", DEFAULT_WORK_MAX_BYTES),
             retention_private_days: get_u32(
                 "RETENTION_PRIVATE_DAYS",
                 DEFAULT_RETENTION_PRIVATE_DAYS,
@@ -305,6 +317,9 @@ impl ArenaConfig {
         if self.preview_max_bytes == 0 {
             return Err(ConfigError::ZeroLimit("PREVIEW_MAX_BYTES"));
         }
+        if self.work_max_bytes == 0 {
+            return Err(ConfigError::ZeroLimit("WORK_MAX_BYTES"));
+        }
         Ok(())
     }
 }
@@ -341,6 +356,8 @@ mod tests {
         assert_eq!(config.build_timeout_secs, DEFAULT_BUILD_TIMEOUT_SECS);
         assert_eq!(config.source_max_bytes, DEFAULT_SOURCE_MAX_BYTES);
         assert_eq!(config.preview_max_bytes, DEFAULT_PREVIEW_MAX_BYTES);
+        assert_eq!(config.work_max_bytes, DEFAULT_WORK_MAX_BYTES);
+        assert_eq!(config.export_root, PathBuf::from(DEFAULT_EXPORT_ROOT));
         assert_eq!(
             config.retention_private_days,
             DEFAULT_RETENTION_PRIVATE_DAYS
@@ -389,11 +406,13 @@ mod tests {
             ("WORKER_IMAGE", "ghcr.io/acme/arena@sha256:abc"),
             ("ARENA_LLM_SOCKET", "/run/arena/custom.sock"),
             ("ARENA_LLM_SOCKET_VOLUME", "custom-sock"),
+            ("ARENA_EXPORT_ROOT", "/var/lib/arena-exports"),
             ("MAX_CONCURRENT_RUNS", "8"),
             ("RUN_TIMEOUT_SECS", "120"),
             ("BUILD_TIMEOUT_SECS", "60"),
             ("SOURCE_MAX_BYTES", "1024"),
             ("PREVIEW_MAX_BYTES", "2048"),
+            ("WORK_MAX_BYTES", "4096"),
             ("RETENTION_PRIVATE_DAYS", "3"),
             ("RETENTION_PREVIEW_DAYS", "4"),
             ("ARENA_WEBHOOK_SECRET", "webhook-secret"),
@@ -432,11 +451,13 @@ mod tests {
         );
         assert_eq!(config.llm_socket, PathBuf::from("/run/arena/custom.sock"));
         assert_eq!(config.llm_socket_volume, "custom-sock");
+        assert_eq!(config.export_root, PathBuf::from("/var/lib/arena-exports"));
         assert_eq!(config.max_concurrent_runs, 8);
         assert_eq!(config.run_timeout_secs, 120);
         assert_eq!(config.build_timeout_secs, 60);
         assert_eq!(config.source_max_bytes, 1024);
         assert_eq!(config.preview_max_bytes, 2048);
+        assert_eq!(config.work_max_bytes, 4096);
         assert_eq!(config.retention_private_days, 3);
         assert_eq!(config.retention_preview_days, 4);
         assert_eq!(
@@ -468,6 +489,7 @@ mod tests {
             ("BUILD_TIMEOUT_SECS", "0"),
             ("SOURCE_MAX_BYTES", "-1"),
             ("PREVIEW_MAX_BYTES", "0"),
+            ("WORK_MAX_BYTES", "0"),
             ("S3_FORCE_PATH_STYLE", "maybe"),
             ("MINIO_FORCE_PATH_STYLE", "0"),
         ]));
@@ -477,6 +499,7 @@ mod tests {
         assert_eq!(config.build_timeout_secs, DEFAULT_BUILD_TIMEOUT_SECS);
         assert_eq!(config.source_max_bytes, DEFAULT_SOURCE_MAX_BYTES);
         assert_eq!(config.preview_max_bytes, DEFAULT_PREVIEW_MAX_BYTES);
+        assert_eq!(config.work_max_bytes, DEFAULT_WORK_MAX_BYTES);
         assert!(config.public_s3.force_path_style);
         assert!(!config.minio.force_path_style);
         config.validate().unwrap();

@@ -12,7 +12,9 @@ use lmhub_arena::publish::{
     reindex_public_with_force, stats_from_results, ExportStateWriter, IndexLock, NoopIndexLock,
     PublishError, PublishRequest, INDEX_KEY, STATS_KEY,
 };
-use lmhub_arena::s3::{validate_key, ArenaStore, ArenaStores, MemoryStore, StoreError};
+use lmhub_arena::s3::{
+    run_object_key, validate_key, ArenaStore, ArenaStores, MemoryStore, StoreError,
+};
 use lmhub_arena::types::{
     AgentStatus, Arena, ArenaStatsV2, ArenaStatus, BuildStatus, ExportState, IndexModelV2, IndexV2,
     PreviewBuild, PreviewManifest, PreviewStatus, ResultV2, Run, RunStatus,
@@ -143,7 +145,7 @@ fn fixture(run_id: &str, provider: &str, model: &str) -> Fixture {
         task_id: "website".into(),
         task_version: 1,
         task_prompt: "Build a website.".into(),
-        prompt_sha256: "d24a8c422540fad3707662c4a78456bc13863230eb48f91c340a2264f8cb1468".into(),
+        prompt_sha256: "67661bd67f0b240478593a2d715c79a292bf5a5e98b35afa8dc48963592719a6".into(),
         catalog_version: None,
         config: json!({}),
         status: ArenaStatus::Finished,
@@ -453,19 +455,37 @@ async fn publish_uploads_in_contract_order_and_layout() {
 }
 
 #[tokio::test]
-async fn public_result_with_private_paths_is_rejected_before_upload() {
+async fn public_result_private_paths_in_tool_errors_are_scrubbed_before_upload() {
     let mut fixture = fixture(RUN, "openai", "gpt-5.5");
-    fixture.result.errors = vec!["/work/artifacts/export/private/source.tar.gz".into()];
+    fixture.result.errors = vec![
+        "run_command failed: /work/foo: permission denied".into(),
+        "could not read statistics.json".into(),
+    ];
+    fixture.result.tool_stats[0].errors[0].message =
+        "write_file refused /work/workspace/private/build.log".into();
     let events = Arc::new(Mutex::new(Vec::new()));
     let fail = Arc::new(Mutex::new(None));
     let (stores, events) = recording_stores(events, fail);
     let repo = RecordingRepo::new();
-    let error = publish_export(&request(&stores, &fixture, &NoopIndexLock, Some(&repo)))
+    publish_export(&request(&stores, &fixture, &NoopIndexLock, Some(&repo)))
         .await
-        .unwrap_err();
-    assert!(matches!(error, PublishError::UnsafeResult(_)));
-    assert!(events.lock().unwrap().is_empty());
-    assert_eq!(repo.states(), vec![ExportState::Failed]);
+        .expect("benign private paths in error text are normalized");
+
+    let key = run_object_key(RUN, DIR, "result.json");
+    let bytes = stores.public.get(&key).await.unwrap().unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    for marker in ["/work/", "statistics.json", "build.log"] {
+        assert!(
+            !text.contains(marker),
+            "published result leaked {marker:?}: {text}"
+        );
+    }
+    assert!(text.contains("[private]"));
+    assert!(events.lock().unwrap().contains(&format!("public:{key}")));
+    assert_eq!(
+        repo.states(),
+        vec![ExportState::Uploaded, ExportState::Indexed]
+    );
 }
 
 #[tokio::test]

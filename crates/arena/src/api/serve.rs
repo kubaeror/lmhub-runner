@@ -10,11 +10,13 @@
 //! the bearer token; there is no unauthenticated mode.
 
 use super::catalog::{CatalogProvider, ModelsDevCatalog};
-use super::{router, ApiState};
+use super::{router, ApiState, ArenaCanceller};
 use crate::config::{ArenaConfig, ConfigError};
 use crate::db::ArenaRepository;
+use crate::docker::DockerRuntime;
 use crate::llm_proxy::{serve_uds, ProxyState, RepositoryAuthorizer};
 use crate::publish::PgIndexLock;
+use crate::queue;
 use crate::s3::ArenaStores;
 use lmhub_core::Provider;
 use std::collections::HashMap;
@@ -23,6 +25,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use uuid::Uuid;
 
 /// models.dev cache TTL when the process starts. A stale cache is accepted by
 /// the loader; a total miss (no cache, no network) fails startup.
@@ -149,15 +152,6 @@ pub async fn run(config: ArenaConfig) -> Result<(), ServeError> {
             addr: config.bind,
             source,
         })?;
-    let state = ApiState::new(
-        Arc::new(repo.clone()),
-        stores,
-        Arc::new(config.clone()),
-        prepared.token,
-        Arc::new(catalog),
-        tasks_dir.clone(),
-        Arc::new(PgIndexLock::from_repository(&repo)),
-    );
 
     let providers: HashMap<String, Arc<dyn Provider>> = registry
         .all()
@@ -166,8 +160,38 @@ pub async fn run(config: ArenaConfig) -> Result<(), ServeError> {
         .collect();
     let proxy_state = ProxyState::new(
         providers,
-        Arc::new(RepositoryAuthorizer::new(Arc::new(repo))),
+        Arc::new(RepositoryAuthorizer::new(Arc::new(repo.clone()))),
     );
+
+    // Cancelling an arena must stop its running containers and drop any
+    // in-flight proxy calls. The queue dispatcher is a later slice, but the
+    // cancel path is usable today and must not leave a worker running.
+    let docker = DockerRuntime::connect()
+        .await
+        .map_err(|error| ServeError::Runtime(format!("cannot connect to Docker: {error}")))?;
+    std::fs::create_dir_all(&config.export_root).map_err(|source| {
+        ServeError::Runtime(format!(
+            "cannot create the arena export directory {}: {source}",
+            config.export_root.display()
+        ))
+    })?;
+    let canceller = Arc::new(QueueArenaCanceller {
+        repo: repo.clone(),
+        docker,
+        export_root: config.export_root.clone(),
+        proxy: proxy_state.clone(),
+    });
+
+    let state = ApiState::new(
+        Arc::new(repo.clone()),
+        stores,
+        Arc::new(config.clone()),
+        prepared.token,
+        Arc::new(catalog),
+        tasks_dir.clone(),
+        Arc::new(PgIndexLock::from_repository(&repo)),
+    )
+    .with_arena_canceller(canceller);
 
     if let Some(parent) = config.llm_socket.parent() {
         std::fs::create_dir_all(parent).map_err(|source| {
@@ -242,6 +266,63 @@ pub async fn run(config: ArenaConfig) -> Result<(), ServeError> {
 struct Prepared {
     token: crate::config::SecretString,
     database_url: crate::config::SecretString,
+}
+
+/// Production cancel side effects: stop the worker container, recover any
+/// terminal artifacts, and cancel in-flight proxy calls.
+struct QueueArenaCanceller {
+    repo: ArenaRepository,
+    docker: DockerRuntime,
+    export_root: PathBuf,
+    proxy: ProxyState,
+}
+
+#[async_trait::async_trait]
+impl ArenaCanceller for QueueArenaCanceller {
+    async fn cancel_runs(&self, arena_id: Uuid, run_ids: &[String]) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for run_id in run_ids {
+            // Cancel the proxy first: even if Docker is unhealthy, an
+            // in-flight provider call must be dropped as soon as possible.
+            self.proxy.cancel_run(run_id);
+            let parsed = match Uuid::parse_str(run_id) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    errors.push(format!("run {run_id} is not a valid UUID"));
+                    continue;
+                }
+            };
+            match queue::cancel_run(
+                &self.repo,
+                &self.docker,
+                parsed,
+                queue::RECOVERY_STOP_GRACE,
+                &self.export_root,
+            )
+            .await
+            {
+                Ok(_) => tracing::info!(
+                    %arena_id,
+                    %run_id,
+                    "arena cancel stopped the active run container"
+                ),
+                Err(error) => {
+                    tracing::error!(
+                        %arena_id,
+                        %run_id,
+                        %error,
+                        "arena cancel could not stop the active run container"
+                    );
+                    errors.push(format!("run {run_id}: {error}"));
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
 }
 
 /// Fail startup clearly when a required piece is absent.

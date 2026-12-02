@@ -145,7 +145,15 @@ pub async fn launch_claimed(
         .worker_image()
         .ok_or(QueueError::Docker(DockerError::MissingImage))?;
 
-    let spec = LaunchSpec::new(run.id.clone(), run.arena_id.clone(), image);
+    let spec = {
+        let mut spec = LaunchSpec::for_worker(run.id.clone(), run.arena_id.clone(), image);
+        // Integration tests replace this with a shell stub; production always
+        // keeps the explicit `arena worker --spec /work/spec.json` command.
+        if let Some(command) = docker.worker_command() {
+            spec.command = Some(command.to_vec());
+        }
+        spec
+    };
     let handle = match docker.create_run(spec).await {
         Ok(handle) => handle,
         Err(error) => {

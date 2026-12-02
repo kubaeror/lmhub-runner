@@ -792,13 +792,6 @@ fn collect_static_files(root: &Path) -> Result<Vec<PlannedStaticFile>, PreviewPa
             }
             let relative = relative_dir.join(entry.file_name());
             let relative = crate::export::validate_preview_relative(&relative)?;
-            if crate::export::preview_entry_is_private(&relative) {
-                tracing::warn!(path = %relative, "private/source entry excluded from preview");
-                continue;
-            }
-            if crate::export::preview_entry_is_server_code(&relative) {
-                return Err(PreviewPackageError::ServerCode(relative));
-            }
             let size = entry
                 .metadata()
                 .map_err(|source| PreviewPackageError::Io {
@@ -814,6 +807,18 @@ fn collect_static_files(root: &Path) -> Result<Vec<PlannedStaticFile>, PreviewPa
         }
     }
     files.sort_by(|a, b| a.relative.cmp(&b.relative));
+    let names: std::collections::HashSet<String> =
+        files.iter().map(|file| file.relative.clone()).collect();
+    for file in &files {
+        if let Some(error) = crate::export::preview_entry_error_with_files(&file.relative, &names) {
+            return Err(match error {
+                crate::export::PreviewError::ServerCode(name) => {
+                    PreviewPackageError::ServerCode(name)
+                }
+                other => other.into(),
+            });
+        }
+    }
     Ok(files)
 }
 
@@ -993,15 +998,13 @@ mod tests {
         std::fs::write(out.join("about/index.html"), "<html>about</html>").unwrap();
         std::fs::write(out.join("404.html"), "<html>missing</html>").unwrap();
         std::fs::write(out.join("_next/static/app.js"), "console.log(1)").unwrap();
-        std::fs::write(out.join("_next/static/app.js.map"), "{}").unwrap();
-        std::fs::write(out.join("about/page.tsx"), "export default 1").unwrap();
-        std::fs::write(out.join(".env.local"), "SECRET=1").unwrap();
-        std::fs::create_dir_all(out.join(".env.d")).unwrap();
-        std::fs::write(out.join(".env.d/secret"), "SECRET=2").unwrap();
-        std::fs::create_dir_all(out.join("node_modules/pkg")).unwrap();
-        std::fs::write(out.join("node_modules/pkg/index.js"), "x").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(out.join("index.html"), out.join("link.html")).unwrap();
+        std::fs::write(out.join("_next/static/app.css"), "body{}").unwrap();
+        std::fs::write(out.join("robots.txt"), "User-agent: *").unwrap();
+        std::fs::write(out.join("_next/static/chunk.json"), "{\"ok\":true}").unwrap();
+        // Next.js 16/Turbopack static export emits route RSC payloads beside
+        // the HTML file plus `__next.*` internals.
+        std::fs::write(out.join("index.txt"), "x").unwrap();
+        std::fs::write(out.join("__next._full.txt"), "x").unwrap();
     }
 
     fn tar_names(path: &Path) -> Vec<String> {
@@ -1015,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_tar_excludes_maps_source_env_node_modules_and_symlinks() {
+    fn preview_tar_contains_only_allowlisted_static_output() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
         write_site(&out);
@@ -1028,12 +1031,55 @@ mod tests {
             names,
             [
                 "404.html",
+                "__next._full.txt",
+                "_next/static/app.css",
                 "_next/static/app.js",
+                "_next/static/chunk.json",
                 "about/index.html",
-                "index.html"
+                "index.html",
+                "index.txt",
+                "robots.txt"
             ]
         );
-        assert_eq!(bundle.uncompressed_bytes, 17 + 18 + 20 + 14);
+        assert_eq!(
+            bundle.uncompressed_bytes,
+            20 + 1 + 6 + 14 + 11 + 18 + 17 + 1 + 13
+        );
+    }
+
+    #[test]
+    fn preview_tar_rejects_source_markdown_txt_and_server_output() {
+        for (name, expected) in [
+            ("README.md", "unsupported"),
+            ("source.txt", "unsupported"),
+            ("notes.json.txt", "unsupported"),
+            ("_next/server/app/page.js", "server"),
+            ("middleware.js", "server"),
+            ("app/page.tsx", "source"),
+            ("_next/static/app.js.map", "map"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("out");
+            std::fs::create_dir_all(out.join("_next/static")).unwrap();
+            std::fs::write(out.join("index.html"), "home").unwrap();
+            std::fs::create_dir_all(out.join(name).parent().unwrap()).unwrap();
+            std::fs::write(out.join(name), "x").unwrap();
+            let dest = dir.path().join("preview.tar.gz");
+            let error = write_preview_tar(&out, &dest, 1024 * 1024).unwrap_err();
+            match (expected, &error) {
+                (
+                    "unsupported",
+                    PreviewPackageError::Entry(PreviewError::UnsupportedFile(file)),
+                ) => {
+                    assert!(file.contains(name.rsplit('/').next().unwrap()), "{error}")
+                }
+                ("server", PreviewPackageError::ServerCode(_)) => {}
+                ("source", PreviewPackageError::Entry(PreviewError::SourceFile(_))) => {}
+                ("map", PreviewPackageError::Entry(PreviewError::SourceMap(_))) => {}
+                _ => panic!("{name}: unexpected error {error:?}"),
+            }
+            assert!(!dest.exists());
+        }
     }
 
     #[test]

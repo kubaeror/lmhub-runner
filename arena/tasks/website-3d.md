@@ -7,6 +7,10 @@ for or assume any existing code, configuration, or assets.
 
 - Use pnpm only for package management and for running scripts. Do not use
   npm, yarn, bun, or npx.
+- Dependencies are installed offline by the harness from the fixed
+  `package.json`. Do not run `pnpm install` or any other package-manager
+  install command; the harness runs the offline install and `pnpm build`
+  after your turn.
 - Build with Next.js using the App Router.
 - Configure a static export in `next.config.mjs` (or `next.config.ts`) with
   exactly these settings:
@@ -56,5 +60,5 @@ exact `package.json` and install from it.
 Create a polished, responsive 3D website appropriate for the scenario. The
 hero must contain the interactive 3D scene, and the rest of the page must
 include every requested section, navigation entry, and interaction. When you
-are done, run `pnpm install` and `pnpm build` and confirm that
-`out/index.html` exists.
+are done, the harness runs `pnpm install --offline` and `pnpm build`; that
+build must produce `out/index.html`. Do not run `pnpm install` yourself.

@@ -291,7 +291,7 @@ mod tests {
     fn api_error_envelopes_are_parsed_with_the_request_id() {
         let error = parse_error(
             422,
-            br#"{"error":{"code":"validation","message":"bad model","requestId":"req-1"}}"#,
+            br#"{"error":{"code":"invalid_request","message":"bad model","requestId":"req-1"}}"#,
         );
         match error {
             ClientError::Api {
@@ -301,7 +301,7 @@ mod tests {
                 request_id,
             } => {
                 assert_eq!(status, 422);
-                assert_eq!(code, "validation");
+                assert_eq!(code, "invalid_request");
                 assert_eq!(message, "bad model");
                 assert!(request_id.contains("req-1"));
             }

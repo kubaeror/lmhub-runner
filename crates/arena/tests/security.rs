@@ -81,6 +81,7 @@ fn mock_spec(task_prompt: &str) -> RunSpecFile {
             command_timeout_secs: 10,
             build_timeout_secs: 600,
             screenshot_timeout_secs: 120,
+            work_max_bytes: 5 * 1024 * 1024 * 1024,
         },
         sandbox: RunSpecSandbox {
             allowed_commands: vec!["node".into()],

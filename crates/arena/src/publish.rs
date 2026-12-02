@@ -442,6 +442,11 @@ fn prepare_upload(
     if let Some(queue_ms) = request.run.queue_ms {
         result.phases.queue_ms = queue_ms;
     }
+    // Tool errors often echo the worker's private path (`/work/...`) without
+    // leaking any content. Normalize those benign mentions before the guard
+    // so a normal failed command cannot block publication; the guard then
+    // remains the last line of defence for every other field.
+    scrub_public_result(&mut result);
     let result_text = pretty_json(&result)?;
     guard_public_result(&result_text)?;
     scan_text_artifact("public result.json", &result_text)?;
@@ -1180,6 +1185,46 @@ fn validate_run_dir(dir: &str) -> Result<(), PublishError> {
         )));
     }
     Ok(())
+}
+
+/// Normalize private markers out of free-form public error text.
+///
+/// A tool may legitimately report `cannot open /work/foo` or mention a
+/// `statistics.json` path it failed to read. Those strings carry no source or
+/// secret, but the blanket marker guard would otherwise reject the whole
+/// result. Structured fields (model, scenario, run id) are never scrubbed;
+/// [`guard_public_result`] still rejects a marker anywhere after this pass.
+pub fn scrub_public_result(result: &mut ResultV2) {
+    for message in result.errors.iter_mut() {
+        *message = scrub_public_message(message);
+    }
+    for stat in &mut result.tool_stats {
+        for sample in &mut stat.errors {
+            sample.message = scrub_public_message(&sample.message);
+        }
+    }
+}
+
+fn scrub_public_message(message: &str) -> String {
+    let mut scrubbed = message.to_string();
+    for marker in FORBIDDEN_RESULT_SUBSTRINGS {
+        if scrubbed.contains(marker) {
+            scrubbed = scrubbed.replace(marker, "[private]");
+        }
+    }
+    scrubbed
+}
+
+/// True when a serialized result contains no private marker. Callers that
+/// read historical objects should scrub first, then check; publication
+/// applies both steps before every upload.
+pub fn result_is_publicly_safe(result: &ResultV2) -> bool {
+    let Ok(text) = serde_json::to_string(result) else {
+        return false;
+    };
+    !FORBIDDEN_RESULT_SUBSTRINGS
+        .iter()
+        .any(|marker| text.contains(marker))
 }
 
 fn guard_public_result(text: &str) -> Result<(), PublishError> {

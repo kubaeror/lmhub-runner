@@ -8,7 +8,7 @@
       "stale": false,
       "syncAttempts": 0,
       "taskPrompt": "Build a website from scratch.",
-      "promptSha256": "d24a8c422540fad3707662c4a78456bc13863230eb48f91c340a2264f8cb1468",
+      "promptSha256": "67661bd67f0b240478593a2d715c79a292bf5a5e98b35afa8dc48963592719a6",
       "models": [
         {
           "model": "gpt-5.5",

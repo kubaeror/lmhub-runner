@@ -11,6 +11,7 @@
 pub mod catalog;
 pub mod client;
 pub mod events;
+pub mod health;
 pub mod repo;
 pub mod routes;
 #[cfg(unix)]
@@ -30,6 +31,7 @@ use axum::Router;
 use catalog::CatalogProvider;
 use events::EventHub;
 use futures::FutureExt as _;
+use health::{DiskHealth, HostDiskHealth, DEFAULT_DISK_WARN_PERCENT};
 use repo::ApiRepository;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -45,6 +47,30 @@ pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Header echoed on every response and embedded in every error envelope.
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 
+/// Side effect that stops active runs after the database records a cancel.
+///
+/// The API must remain testable without Docker: production wires
+/// `QueueArenaCanceller` (in `api::serve`), while API tests inject a fake
+/// that records which run ids were active. The handler only passes runs that
+/// were queued/starting/running *before* the DB transition; terminal runs are
+/// never stopped or signalled.
+#[async_trait::async_trait]
+pub trait ArenaCanceller: Send + Sync {
+    async fn cancel_runs(&self, arena_id: Uuid, run_ids: &[String]) -> Result<(), String>;
+}
+
+/// Default used by tests and embedded deployments: the DB cancellation is the
+/// only effect.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopArenaCanceller;
+
+#[async_trait::async_trait]
+impl ArenaCanceller for NoopArenaCanceller {
+    async fn cancel_runs(&self, _arena_id: Uuid, _run_ids: &[String]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// Shared API state. Immutable except for the in-process SSE hub.
 #[derive(Clone)]
 pub struct ApiState {
@@ -59,6 +85,11 @@ pub struct ApiState {
     /// Cross-process lock used by `POST /api/reindex`; production uses the
     /// Postgres advisory lock, tests use the no-op lock.
     pub index_lock: Arc<dyn IndexLock>,
+    /// Stops running containers and in-flight proxy calls on arena cancel.
+    pub canceller: Arc<dyn ArenaCanceller>,
+    /// Host-filesystem probe used by `/api/health`.
+    pub disk: Arc<dyn DiskHealth>,
+    pub disk_warn_percent: f64,
     /// SSE keep-alive interval. Production keeps the 15 s contract; tests
     /// shorten it so heartbeat behavior is observable without sleeping.
     pub sse_heartbeat: Duration,
@@ -100,8 +131,22 @@ impl ApiState {
             events: EventHub::default(),
             started_at: OffsetDateTime::now_utc(),
             index_lock,
+            canceller: Arc::new(NoopArenaCanceller),
+            disk: Arc::new(HostDiskHealth::default()),
+            disk_warn_percent: DEFAULT_DISK_WARN_PERCENT,
             sse_heartbeat: events::SSE_HEARTBEAT,
         }
+    }
+
+    pub fn with_arena_canceller(mut self, canceller: Arc<dyn ArenaCanceller>) -> Self {
+        self.canceller = canceller;
+        self
+    }
+
+    pub fn with_disk_health(mut self, disk: Arc<dyn DiskHealth>, warn_percent: f64) -> Self {
+        self.disk = disk;
+        self.disk_warn_percent = warn_percent;
+        self
     }
 }
 
@@ -335,7 +380,9 @@ impl ApiError {
     }
 
     pub fn validation(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::UNPROCESSABLE_ENTITY, "validation", message)
+        // The plan's stable code set is invalid_request/budget_exceeded; a
+        // semantic model/name error is still a client error, not a new code.
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request", message)
     }
 
     pub fn budget_exceeded(message: impl Into<String>) -> Self {
@@ -696,7 +743,7 @@ mod tests {
             .await
             .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["error"]["code"], "validation");
+        assert_eq!(value["error"]["code"], "invalid_request");
         assert_eq!(value["error"]["message"], "bad model");
         assert_eq!(value["error"]["requestId"], "req-1");
     }

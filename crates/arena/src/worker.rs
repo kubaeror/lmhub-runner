@@ -24,7 +24,7 @@ use crate::export::{
 };
 use crate::preview::{package_preview, PlaywrightScreenshotter, PreviewContext, Screenshotter};
 use crate::remote_provider::RemoteProvider;
-use crate::types::{RunSpecError, RunSpecFile};
+use crate::types::{RunSpecError, RunSpecFile, DEFAULT_WORK_MAX_BYTES};
 use lmhub_agent::{execute, RunSpec};
 use lmhub_core::{
     ChatRequest, ChatResponse, ModelInfo, PricingContext, Provider, ProviderCaps, ReasoningLevel,
@@ -33,7 +33,7 @@ use lmhub_core::{
 use lmhub_sandbox::{SandboxConfig, SandboxRuntime};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{sleep, Instant};
@@ -45,6 +45,8 @@ pub const DEFAULT_WORK_ROOT: &str = "/work";
 pub const SPEC_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Spec polling granularity.
 pub const SPEC_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How often the worker measures the `/work` tree against its soft cap.
+pub const WORK_DISK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Terminal failures of the worker pipeline. Messages are safe to print.
 #[derive(Debug, thiserror::Error)]
@@ -238,6 +240,16 @@ async fn run_worker_inner(
     // SIGTERM kills the active phase and still lets terminal artifacts land.
     let _signal_task = AbortOnDrop(spawn_shutdown_listener(cancel.clone()));
 
+    // The plan's `/work` soft cap is a hard run boundary, not a post-hoc
+    // metric: a filling disk must stop the agent before the host is at risk.
+    let work_max_bytes = if spec.limits.work_max_bytes == 0 {
+        tracing::warn!("worker spec workMaxBytes is zero; using the 5 GiB default");
+        DEFAULT_WORK_MAX_BYTES
+    } else {
+        spec.limits.work_max_bytes
+    };
+    let disk_monitor = WorkDiskMonitor::spawn(work_root.clone(), work_max_bytes, cancel.clone());
+
     // Persisted events stay in the run dir; stdout carries the same JSONL
     // stream (minus UI-only LlmDelta) for the backend's live SSE bridge.
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -325,6 +337,17 @@ async fn run_worker_inner(
     )
     .await;
     let screenshot_ms = preview.capture_ms;
+    // Stop measuring before export packaging writes the (potentially large)
+    // private archive into the same tree.
+    let disk_exceeded = disk_monitor.stop().await;
+    if disk_exceeded {
+        append_terminal_error(
+            &layout.agent_dir.join("errors.log"),
+            &format!(
+                "work_disk_limit: /work exceeded the {work_max_bytes}-byte soft cap; the run was cancelled"
+            ),
+        );
+    }
 
     let agent_ms = outcome.stats.duration_ms.unwrap_or(0);
     let finished_at = pipeline_finished_at(
@@ -367,6 +390,142 @@ struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// Periodic `/work` size monitor.
+///
+/// The agent command runs in its own process group; cancelling the shared
+/// token both stops the agent loop and makes the sandbox drop its
+/// `ProcessGroupGuard`, which SIGKILLs the whole subtree. A filesystem quota
+/// is deliberately not required: the worker can still write terminal
+/// artifacts after the cap trips.
+struct WorkDiskMonitor {
+    task: tokio::task::JoinHandle<()>,
+    exceeded: Arc<AtomicBool>,
+}
+
+impl WorkDiskMonitor {
+    fn spawn(root: PathBuf, max_bytes: u64, cancel: CancellationToken) -> Self {
+        Self::spawn_with_interval(root, max_bytes, cancel, WORK_DISK_POLL_INTERVAL)
+    }
+
+    fn spawn_with_interval(
+        root: PathBuf,
+        max_bytes: u64,
+        cancel: CancellationToken,
+        interval: Duration,
+    ) -> Self {
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&exceeded);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = sleep(interval) => {}
+                }
+                let root = root.clone();
+                let measured = tokio::task::spawn_blocking(move || work_tree_bytes(&root)).await;
+                match measured {
+                    Ok(Ok(bytes)) if bytes > max_bytes => {
+                        flag.store(true, Ordering::SeqCst);
+                        tracing::error!(
+                            measured_bytes = bytes,
+                            max_bytes,
+                            "arena work directory exceeded its soft cap; cancelling the agent"
+                        );
+                        cancel.cancel();
+                        return;
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "cannot measure the arena work directory");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "work-disk measurement task failed");
+                    }
+                }
+            }
+        });
+        Self { task, exceeded }
+    }
+
+    /// Stop the monitor and report whether it tripped. Safe to call after the
+    /// monitor already stopped itself.
+    async fn stop(self) -> bool {
+        self.task.abort();
+        let _ = self.task.await;
+        self.exceeded.load(Ordering::SeqCst)
+    }
+}
+
+/// Sum the logical sizes of regular files below `root`.
+///
+/// Symlinks are never followed (they are not agent-owned disk usage) and the
+/// walk is depth-bounded. Sparse files report their logical length, which is
+/// the conservative value for a disk cap.
+fn work_tree_bytes(root: &Path) -> std::io::Result<u64> {
+    fn walk(root: &Path) -> std::io::Result<u64> {
+        const MAX_DEPTH: usize = 64;
+        let mut total = 0u64;
+        let mut stack = vec![(root.to_path_buf(), 0usize)];
+        while let Some((path, depth)) = stack.pop() {
+            if depth > MAX_DEPTH {
+                continue;
+            }
+            let entries = match std::fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                if file_type.is_symlink() {
+                    continue;
+                }
+                if file_type.is_dir() {
+                    stack.push((entry.path(), depth + 1));
+                } else if file_type.is_file() {
+                    if let Ok(metadata) = std::fs::symlink_metadata(entry.path()) {
+                        if metadata.is_file() {
+                            total = total.saturating_add(metadata.len());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
+    walk(root)
+}
+
+/// Append a terminal error line without following a planted symlink.
+fn append_terminal_error(path: &Path, message: &str) {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    let opened = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let opened = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path);
+    match opened {
+        Ok(mut file) => {
+            if let Err(error) = writeln!(file, "{message}") {
+                tracing::warn!(%error, path = %path.display(), "cannot append terminal error");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "cannot open terminal error log");
+        }
     }
 }
 
@@ -1107,6 +1266,7 @@ mod tests {
                 command_timeout_secs: 10,
                 build_timeout_secs: 600,
                 screenshot_timeout_secs: 120,
+                work_max_bytes: 5 * 1024 * 1024 * 1024,
             },
             sandbox: RunSpecSandbox {
                 allowed_commands: vec!["node".into()],
@@ -1476,5 +1636,51 @@ mod tests {
         // The worker never looks up a real provider key; the only credential
         // is the scoped run token inside the unlinked spec.
         assert_eq!(provider.env_keys(), vec!["ARENA_PROXY".to_string()]);
+    }
+
+    #[test]
+    fn work_tree_bytes_counts_sparse_files_without_following_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("nested")).unwrap();
+        std::fs::write(dir.path().join("small.txt"), b"12345").unwrap();
+        let sparse = std::fs::File::create(dir.path().join("nested/sparse.bin")).unwrap();
+        sparse.set_len(4096).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", dir.path().join("link")).unwrap();
+        assert_eq!(work_tree_bytes(dir.path()).unwrap(), 5 + 4096);
+    }
+
+    #[tokio::test]
+    async fn work_disk_monitor_cancels_when_the_threshold_is_exceeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let sparse = std::fs::File::create(dir.path().join("large.bin")).unwrap();
+        sparse.set_len(8192).unwrap();
+        let cancel = CancellationToken::new();
+        let monitor = WorkDiskMonitor::spawn_with_interval(
+            dir.path().to_path_buf(),
+            1024,
+            cancel.clone(),
+            Duration::from_millis(10),
+        );
+        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+            .await
+            .expect("the disk monitor cancels the agent");
+        assert!(monitor.stop().await);
+    }
+
+    #[tokio::test]
+    async fn work_disk_monitor_stays_quiet_below_the_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("small.bin"), b"ok").unwrap();
+        let cancel = CancellationToken::new();
+        let monitor = WorkDiskMonitor::spawn_with_interval(
+            dir.path().to_path_buf(),
+            1024,
+            cancel.clone(),
+            Duration::from_millis(10),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!cancel.is_cancelled());
+        assert!(!monitor.stop().await);
     }
 }

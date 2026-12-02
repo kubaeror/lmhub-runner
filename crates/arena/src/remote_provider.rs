@@ -176,6 +176,14 @@ impl RemoteProvider {
         let message = self.sanitize(message);
         match code.as_str() {
             "provider_api" => CoreError::Provider(message),
+            // A concurrency slot timeout is a retryable upstream condition,
+            // not a permanent proxy/client error: the next turn should back
+            // off and retry instead of failing the run.
+            "provider_busy" => CoreError::Transient {
+                code: Some(503),
+                retry_after_secs: Some(5),
+                message,
+            },
             "http_transport" => CoreError::Http(message),
             "missing_api_key" => CoreError::MissingApiKey(message),
             "response_parsing" => CoreError::Parse(message),
@@ -191,6 +199,41 @@ impl RemoteProvider {
             // have no dedicated CoreError variant; keep the code visible while
             // preserving the stable `other` kind.
             _ => CoreError::Other(format!("{code}: {message}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider() -> RemoteProvider {
+        RemoteProvider::new(
+            PathBuf::from("/run/arena/llm.sock"),
+            "run-token".into(),
+            "openai".into(),
+            ModelInfo::bare("gpt-5.5"),
+            ProviderCaps::default(),
+        )
+    }
+
+    #[test]
+    fn provider_busy_is_a_retryable_transient_error() {
+        let error = provider().error_from_response(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            br#"{"error":{"code":"provider_busy","message":"timed out waiting for a slot"}}"#,
+        );
+        match error {
+            CoreError::Transient {
+                code,
+                retry_after_secs,
+                message,
+            } => {
+                assert_eq!(code, Some(503));
+                assert_eq!(retry_after_secs, Some(5));
+                assert!(message.contains("timed out waiting for a slot"));
+            }
+            other => panic!("expected transient provider_busy, got {other:?}"),
         }
     }
 }

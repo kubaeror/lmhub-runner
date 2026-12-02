@@ -355,10 +355,18 @@ pub fn is_exact_version(version: &str) -> bool {
         return false;
     }
     // Strip build metadata and pre-release: `1.2.3+build`, `1.2.3-rc.1`.
-    let without_build = version.split_once('+').map_or(version, |(v, _)| v);
-    let core = without_build
-        .split_once('-')
-        .map_or(without_build, |(v, _)| v);
+    // The suffixes themselves must be non-empty and well-formed enough not to
+    // turn a partial version (`1.2.3-`, `1.2.3+`) into a false exact match.
+    let without_build = match version.split_once('+') {
+        Some((core, build)) if !build.is_empty() && !build.contains('+') => core,
+        Some(_) => return false,
+        None => version,
+    };
+    let core = match without_build.split_once('-') {
+        Some((core, pre)) if !pre.is_empty() => core,
+        Some(_) => return false,
+        None => without_build,
+    };
     let parts: Vec<&str> = core.split('.').collect();
     parts.len() == 3
         && parts
@@ -493,6 +501,17 @@ pub struct RunSpecLimits {
     /// Static preview screenshot timeout.
     #[serde(default = "default_screenshot_timeout_secs")]
     pub screenshot_timeout_secs: u64,
+    /// Per-run `/work` soft cap. The worker measures the work root and cancels
+    /// the agent when it is exceeded; older specs default to 5 GiB.
+    #[serde(default = "default_work_max_bytes")]
+    pub work_max_bytes: u64,
+}
+
+/// Default per-run `/work` soft cap (plan: 5 GiB, kill on exceed).
+pub const DEFAULT_WORK_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+fn default_work_max_bytes() -> u64 {
+    DEFAULT_WORK_MAX_BYTES
 }
 
 fn default_build_timeout_secs() -> u64 {
@@ -870,9 +889,17 @@ fn valid_run_timestamp(ts: &str) -> bool {
     };
     let (year, month, day) = (number(0, 4), number(5, 7), number(8, 10));
     let (hour, minute, second) = (number(11, 13), number(14, 16), number(17, 19));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
     (1970..=9999).contains(&year)
         && (1..=12).contains(&month)
-        && (1..=31).contains(&day)
+        && (1..=days_in_month).contains(&day)
         && hour < 24
         && minute < 60
         && second < 60
@@ -911,6 +938,11 @@ mod tests {
         assert!(scenario_ts_from_run_id("website").is_none());
         assert!(scenario_ts_from_run_id("website_2026-13-01T12-00-00-000Z").is_none());
         assert!(scenario_ts_from_run_id("website_2026-12-01T12:00:00.000Z").is_none());
+        assert!(scenario_ts_from_run_id("website_2026-02-29T12-00-00-000Z").is_none());
+        assert!(scenario_ts_from_run_id("website_2024-02-29T12-00-00-000Z").is_some());
+        assert!(scenario_ts_from_run_id("website_2026-04-31T12-00-00-000Z").is_none());
+        assert!(scenario_ts_from_run_id("website_2026-01-32T12-00-00-000Z").is_none());
+        assert!(scenario_ts_from_run_id("website_2026-12-01T24-00-00-000Z").is_none());
     }
 
     #[test]
@@ -926,12 +958,19 @@ mod tests {
         assert!(is_exact_version("16.4.6"));
         assert!(is_exact_version("0.187.0"));
         assert!(is_exact_version("1.2.3-rc.1"));
+        assert!(is_exact_version("1.2.3-rc-1"));
+        assert!(is_exact_version("1.2.3+build.5"));
+        assert!(is_exact_version("1.2.3-rc.1+build.5"));
         assert!(!is_exact_version("^16.4.6"));
         assert!(!is_exact_version("~16.4.6"));
         assert!(!is_exact_version(">=16.4.6"));
         assert!(!is_exact_version("16.x"));
         assert!(!is_exact_version("latest"));
         assert!(!is_exact_version("16.4"));
+        assert!(!is_exact_version("1.2.3-"));
+        assert!(!is_exact_version("1.2.3+"));
+        assert!(!is_exact_version("1.2.3-rc.1+"));
+        assert!(!is_exact_version("1.2.3+build+extra"));
     }
 
     #[test]
@@ -1016,6 +1055,7 @@ mod tests {
         .unwrap();
         assert_eq!(limits.build_timeout_secs, 600);
         assert_eq!(limits.screenshot_timeout_secs, 120);
+        assert_eq!(limits.work_max_bytes, 5 * 1024 * 1024 * 1024);
         let explicit: RunSpecLimits = serde_json::from_value(serde_json::json!({
             "maxTurns": 5,
             "maxOutputTokens": 1024,
@@ -1024,11 +1064,13 @@ mod tests {
             "runDeadlineSecs": 900,
             "commandTimeoutSecs": 90,
             "buildTimeoutSecs": 42,
-            "screenshotTimeoutSecs": 7
+            "screenshotTimeoutSecs": 7,
+            "workMaxBytes": 4096
         }))
         .unwrap();
         assert_eq!(explicit.build_timeout_secs, 42);
         assert_eq!(explicit.screenshot_timeout_secs, 7);
+        assert_eq!(explicit.work_max_bytes, 4096);
     }
 
     #[test]

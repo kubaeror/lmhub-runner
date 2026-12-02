@@ -60,15 +60,19 @@ RUN mkdir -p /work/workspace /work/artifacts /work/.home /work/tmp /work/.pnpm-s
     && chmod 0755 /opt/arena /opt/arena/scripts \
     && chmod 0755 /opt/arena/scripts/preview-screenshot.cjs
 
-# Seed the shared store with every exact task pin. This is the only step that
-# needs the network; the worker never installs from the registry.
+# Seed the shared store and the agent-visible pnpm metadata cache with every
+# exact task pin. This is the only step that needs the network; the worker
+# never installs from the registry. The metadata cache must live under
+# `/work/.home` because build commands run with HOME=/work/.home and offline
+# resolution fails without it.
 #
 # The task catalog and the seed script stay in the final image: the backend
 # reads `<ARENA_TASKS_DIR>/<id>.toml|.md` at runtime for /api/tasks, prompt
 # hashing and spec creation. Keep them root-owned and read-only for the agent.
-RUN python3 /opt/arena/prewarm-pnpm-store.py /opt/arena/tasks /work/.pnpm-store \
-    && chown -R agent:agent /work/.pnpm-store \
+RUN python3 /opt/arena/prewarm-pnpm-store.py /opt/arena/tasks /work/.pnpm-store /work/.home \
+    && chown -R agent:agent /work/.pnpm-store /work/.home \
     && chmod -R u+rwX,g+rwX /work/.pnpm-store \
+    && chmod 0700 /work/.home \
     && chmod 0755 /opt/arena/prewarm-pnpm-store.py \
     && chmod -R a-w /opt/arena/tasks \
     && test -f /opt/arena/tasks/website.toml \
@@ -82,5 +86,8 @@ COPY --from=builder /src/target/release/lmhub-runner /usr/local/bin/lmhub-runner
 WORKDIR /work
 EXPOSE 8080
 
-# Compose supplies `arena serve` or `arena worker --spec /work/spec.json`.
+# The backend/worker image runs one of two roles. Compose overrides the
+# command for `serve`; the default is always a worker with an explicit spec
+# path so Docker can never invoke the no-argument TUI.
 ENTRYPOINT ["lmhub-runner"]
+CMD ["arena", "worker", "--spec", "/work/spec.json"]

@@ -5,6 +5,17 @@ The public `result.json` schema is versioned here as
 the authoritative Zod contract (`web/packages/contracts/src/arena.ts`); this repo
 must not vendor or fork it.
 
+## Preview bundle allowlist
+
+`preview.tar.gz` contains compiled static output only. The validator uses an
+allowlist (`html`, `htm`, `css`, `js`, `mjs`, `cjs`, `json`, images, fonts,
+`wasm`, `webmanifest`) and rejects unknown extensions. `robots.txt` is always
+allowed; other `.txt` files are accepted only when they are a Next.js RSC
+payload next to their route's `.html` (`index.txt`, `__next.*.txt`). Source
+files, source maps, `.env*`, `node_modules`, server bundles and a plain
+`README.md`/`source.txt` are rejected, and the preview is marked unavailable
+rather than silently published.
+
 ## Unknown pricing
 
 `costUsd` is `null` when pricing is unknown. It is never fabricated as `0`.

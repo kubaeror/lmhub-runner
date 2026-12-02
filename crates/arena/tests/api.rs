@@ -12,8 +12,9 @@ use http_body_util::BodyExt as _;
 use lmhub_arena::api::catalog::{ProviderInfo, StaticCatalog};
 use lmhub_arena::api::client::{ArenaClient, ClientError};
 use lmhub_arena::api::events::{ApiEvent, EventHub, SseTotals};
+use lmhub_arena::api::health::{DiskUsage, FixedDiskHealth};
 use lmhub_arena::api::repo::{ApiRepository, MemoryRepository};
-use lmhub_arena::api::{router, ApiState};
+use lmhub_arena::api::{router, ApiState, ArenaCanceller};
 use lmhub_arena::config::{ArenaConfig, SecretString};
 use lmhub_arena::publish::NoopIndexLock;
 use lmhub_arena::s3::{ArenaStore, ArenaStores, MemoryStore, StoreError};
@@ -23,7 +24,7 @@ use lmhub_arena::types::{
 };
 use lmhub_core::{Capabilities, ModelInfo, ReasoningLevel};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use tower::ServiceExt as _;
@@ -88,6 +89,44 @@ impl TestEnv {
             hub,
             _socket: socket,
             _tmp: tmp,
+        }
+    }
+
+    fn with_canceller(canceller: Arc<dyn ArenaCanceller>) -> Self {
+        let mut env = Self::with_socket();
+        env.state = env.state.clone().with_arena_canceller(canceller);
+        env.router = router(env.state.clone());
+        env
+    }
+
+    fn with_disk_usage(usage: DiskUsage, warn_percent: f64) -> Self {
+        let mut env = Self::with_socket();
+        env.state = env
+            .state
+            .clone()
+            .with_disk_health(Arc::new(FixedDiskHealth(usage)), warn_percent);
+        env.router = router(env.state.clone());
+        env
+    }
+}
+
+#[derive(Default)]
+struct RecordingCanceller {
+    calls: Mutex<Vec<(Uuid, Vec<String>)>>,
+    fail: bool,
+}
+
+#[async_trait::async_trait]
+impl ArenaCanceller for RecordingCanceller {
+    async fn cancel_runs(&self, arena_id: Uuid, run_ids: &[String]) -> Result<(), String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((arena_id, run_ids.to_vec()));
+        if self.fail {
+            Err("docker stop failed".into())
+        } else {
+            Ok(())
         }
     }
 }
@@ -331,6 +370,50 @@ async fn health_is_503_when_a_store_or_socket_is_missing() {
 }
 
 #[tokio::test]
+async fn health_fails_above_the_injected_disk_threshold() {
+    let under = TestEnv::with_disk_usage(
+        DiskUsage {
+            total_bytes: 1000,
+            available_bytes: 250,
+        },
+        80.0,
+    );
+    let (status, _, bytes) = call(
+        &under,
+        request(Method::GET, "/api/health", Some(TOKEN), None),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body = json(&bytes);
+    assert_eq!(body["checks"]["disk"]["ok"], true);
+    assert_eq!(body["checks"]["disk"]["usedPercent"], 75.0);
+    assert_eq!(body["checks"]["disk"]["warnPercent"], 80.0);
+
+    let over = TestEnv::with_disk_usage(
+        DiskUsage {
+            total_bytes: 1000,
+            available_bytes: 199,
+        },
+        80.0,
+    );
+    let (status, _, bytes) = call(
+        &over,
+        request(Method::GET, "/api/health", Some(TOKEN), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let body = json(&bytes);
+    assert_eq!(body["status"], "unhealthy");
+    assert_eq!(body["checks"]["disk"]["ok"], false);
+    assert!(body["checks"]["disk"]["usedPercent"].as_f64().unwrap() > 80.0);
+}
+
+#[tokio::test]
 async fn request_id_is_echoed_in_headers_and_error_envelopes() {
     let env = TestEnv::new();
     let request = Request::builder()
@@ -408,7 +491,7 @@ async fn create_validation_returns_422_not_500() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(json(&bytes)["error"]["code"], "validation");
+    assert_eq!(json(&bytes)["error"]["code"], "invalid_request");
 
     let mut unknown_model = create_body("high");
     unknown_model["models"] = serde_json::json!([
@@ -760,7 +843,9 @@ async fn run_detail_reads_the_public_result_and_never_exposes_private_paths() {
     let fixture =
         std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/result.json"))
             .unwrap();
-    let _: ResultV2 = serde_json::from_slice(&fixture).unwrap();
+    let mut stored: ResultV2 = serde_json::from_slice(&fixture).unwrap();
+    stored.errors.push("tool failed: /work/foo".into());
+    let fixture = serde_json::to_vec(&stored).unwrap();
     env.state
         .stores
         .public
@@ -791,6 +876,8 @@ async fn run_detail_reads_the_public_result_and_never_exposes_private_paths() {
     let text = String::from_utf8_lossy(&bytes);
     assert!(!text.contains("lmhub-arena-private"), "{text}");
     assert!(!text.contains("source.tar.gz"), "{text}");
+    assert!(!text.contains("/work/"), "{text}");
+    assert_eq!(body["result"]["errors"][0], "tool failed: [private]foo");
 
     let mut missing = sample_run(
         "3f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
@@ -924,6 +1011,111 @@ async fn cancel_and_retry_follow_the_lifecycle() {
         .unwrap();
     assert_eq!(cancelled.status, RunStatus::Cancelled);
     assert_eq!(cancelled.agent_status, Some(AgentStatus::Cancelled));
+}
+
+#[tokio::test]
+async fn cancel_signals_active_runs_but_never_terminal_ones() {
+    let canceller = Arc::new(RecordingCanceller::default());
+    let env = TestEnv::with_canceller(canceller.clone());
+    let arena_id = Uuid::new_v4().to_string();
+    let running = Uuid::new_v4().to_string();
+    let queued = Uuid::new_v4().to_string();
+    let finished = Uuid::new_v4().to_string();
+    let failed = Uuid::new_v4().to_string();
+    env.repo.seed(
+        sample_arena(&arena_id, ArenaStatus::Running),
+        vec![
+            sample_run(&running, &arena_id, RunStatus::Running),
+            sample_run(&queued, &arena_id, RunStatus::Queued),
+            sample_run(&finished, &arena_id, RunStatus::Finished),
+            sample_run(&failed, &arena_id, RunStatus::Failed),
+        ],
+    );
+
+    let (status, _, bytes) = call(
+        &env,
+        request(
+            Method::POST,
+            &format!("/api/arenas/{arena_id}/cancel"),
+            Some(TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(json(&bytes)["status"], "cancelled");
+
+    let calls = canceller.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, Uuid::parse_str(&arena_id).unwrap());
+    let cancelled: std::collections::HashSet<&str> =
+        calls[0].1.iter().map(String::as_str).collect();
+    assert!(cancelled.contains(running.as_str()));
+    assert!(cancelled.contains(queued.as_str()));
+    assert!(!cancelled.contains(finished.as_str()));
+    assert!(!cancelled.contains(failed.as_str()));
+
+    // The DB state remains authoritative after the side effects.
+    let arena = env
+        .repo
+        .get_arena(Uuid::parse_str(&arena_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(arena.status, ArenaStatus::Cancelled);
+    assert_eq!(
+        env.repo
+            .get_run(Uuid::parse_str(&running).unwrap())
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Cancelled
+    );
+    assert_eq!(
+        env.repo
+            .get_run(Uuid::parse_str(&finished).unwrap())
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Finished
+    );
+}
+
+#[tokio::test]
+async fn cancel_reports_a_failed_side_effect_without_rolling_back_the_database() {
+    let canceller = Arc::new(RecordingCanceller {
+        calls: Mutex::new(Vec::new()),
+        fail: true,
+    });
+    let env = TestEnv::with_canceller(canceller);
+    let arena_id = Uuid::new_v4().to_string();
+    let running = Uuid::new_v4().to_string();
+    env.repo.seed(
+        sample_arena(&arena_id, ArenaStatus::Running),
+        vec![sample_run(&running, &arena_id, RunStatus::Running)],
+    );
+    let (status, _, bytes) = call(
+        &env,
+        request(
+            Method::POST,
+            &format!("/api/arenas/{arena_id}/cancel"),
+            Some(TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json(&bytes)["error"]["code"], "docker_unavailable");
+    let run = env
+        .repo
+        .get_run(Uuid::parse_str(&running).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Cancelled);
 }
 
 #[tokio::test]
@@ -1257,7 +1449,7 @@ async fn source_and_file_enforce_the_configured_and_file_caps() {
     ] {
         let (status, _, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}");
-        assert_eq!(json(&bytes)["error"]["code"], "validation");
+        assert_eq!(json(&bytes)["error"]["code"], "invalid_request");
     }
 
     // The archive may be within SOURCE_MAX_BYTES while one text file exceeds
@@ -1289,7 +1481,7 @@ async fn source_and_file_enforce_the_configured_and_file_caps() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(json(&bytes)["error"]["code"], "validation");
+    assert_eq!(json(&bytes)["error"]["code"], "invalid_request");
 }
 
 #[tokio::test]

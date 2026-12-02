@@ -3,9 +3,14 @@
 //! The commands are fixed by the worker, never taken from the model:
 //!
 //! ```text
-//! pnpm install --offline --frozen-lockfile --store-dir <work>/.pnpm-store
+//! pnpm install --offline --no-frozen-lockfile --store-dir <work>/.pnpm-store
 //! pnpm build
 //! ```
+//!
+//! The workspace has no lockfile (the agent is told not to create one), and
+//! `CI=1` would otherwise make pnpm require a frozen lockfile. The explicit
+//! `--no-frozen-lockfile` keeps an offline install from failing before it
+//! resolves anything.
 //!
 //! They run through [`lmhub_sandbox::proc::run_fixed_command`] as the spec's
 //! unprivileged `agent` UID/GID (when the worker runs as root), with the same
@@ -36,7 +41,15 @@ pub const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 pub const NOT_RUN_LOG: &str = "not run\n";
 
 /// Fixed install arguments (the store path is appended by the runner).
-pub const INSTALL_ARGS: &[&str] = &["install", "--offline", "--frozen-lockfile", "--store-dir"];
+///
+/// `--no-frozen-lockfile` is explicit because `CI=1` makes pnpm prefer a
+/// frozen lockfile, and the arena workspace intentionally has no lockfile.
+pub const INSTALL_ARGS: &[&str] = &[
+    "install",
+    "--offline",
+    "--no-frozen-lockfile",
+    "--store-dir",
+];
 /// Fixed build command.
 pub const BUILD_ARGS: &[&str] = &["build"];
 
@@ -863,7 +876,7 @@ mod tests {
                 "pnpm",
                 "install",
                 "--offline",
-                "--frozen-lockfile",
+                "--no-frozen-lockfile",
                 "--store-dir",
                 "/work/.pnpm-store"
             ]

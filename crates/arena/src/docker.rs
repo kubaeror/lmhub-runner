@@ -41,6 +41,24 @@ pub const RUN_LABEL: &str = "lmhub.arena.run_id";
 /// Label carrying the arena UUID.
 pub const ARENA_LABEL: &str = "lmhub.arena.arena_id";
 
+/// Fixed worker spec path inside the per-run `/work` volume.
+pub const WORKER_SPEC_PATH: &str = "/work/spec.json";
+
+/// Default command for a production worker container.
+///
+/// The image entrypoint is `lmhub-runner`, so Docker runs
+/// `lmhub-runner arena worker --spec /work/spec.json`. The image also declares
+/// this as `CMD`; setting it on the container is defence in depth so a
+/// registry/image change can never start the no-argument TUI in a worker.
+pub fn production_worker_command() -> Vec<String> {
+    vec![
+        "arena".to_string(),
+        "worker".to_string(),
+        "--spec".to_string(),
+        WORKER_SPEC_PATH.to_string(),
+    ]
+}
+
 /// Default shared volume holding the LLM proxy Unix socket (read-only here).
 pub const DEFAULT_SOCKET_VOLUME: &str = "arena-llm-sock";
 /// Shared pnpm store volume (public package data only).
@@ -63,8 +81,9 @@ pub struct LaunchSpec {
     pub run_id: String,
     pub arena_id: String,
     pub image: String,
-    /// Overrides the image command. Production passes `None` and relies on the
-    /// backend image entrypoint; the Docker tests use a shell stub.
+    /// Container command (image `CMD` override). Production sets the explicit
+    /// worker command via [`LaunchSpec::for_worker`]; Docker tests use a shell
+    /// stub via the runtime's worker-command override.
     pub command: Option<Vec<String>>,
     /// Overrides the image's socket group. Tests use a numeric GID because the
     /// stub `node` image has no `arena-llm` group entry.
@@ -94,6 +113,17 @@ impl LaunchSpec {
             container_name: None,
             label_volume: None,
         }
+    }
+
+    /// Production launch spec: always carries the explicit worker command.
+    pub fn for_worker(
+        run_id: impl Into<String>,
+        arena_id: impl Into<String>,
+        image: impl Into<String>,
+    ) -> Self {
+        let mut spec = Self::new(run_id, arena_id, image);
+        spec.command = Some(production_worker_command());
+        spec
     }
 }
 
@@ -219,7 +249,10 @@ impl DockerRuntime {
         Ok(Self {
             docker,
             worker_image: env_non_empty("WORKER_IMAGE"),
-            worker_command: None,
+            // Production always has an explicit command; `launch_claimed`
+            // also sets it on the spec so per-run containers do not depend on
+            // Docker's image `CMD` falling through to the binary default.
+            worker_command: Some(production_worker_command()),
             socket_volume: env_non_empty("ARENA_LLM_SOCKET_VOLUME")
                 .unwrap_or_else(|| DEFAULT_SOCKET_VOLUME.to_string()),
             pnpm_store_volume: DEFAULT_PNPM_STORE_VOLUME.to_string(),
@@ -261,6 +294,12 @@ impl DockerRuntime {
     pub fn with_worker_command(mut self, command: Vec<String>) -> Self {
         self.worker_command = Some(command);
         self
+    }
+
+    /// Explicit worker command, when configured. Tests override it with a
+    /// shell stub; production keeps [`production_worker_command`].
+    pub fn worker_command(&self) -> Option<&[String]> {
+        self.worker_command.as_deref()
     }
 
     pub fn with_socket_group(mut self, group: impl Into<String>) -> Self {
@@ -1275,5 +1314,35 @@ mod tests {
     fn container_labels_are_the_recovery_contract() {
         assert_eq!(RUN_LABEL, "lmhub.arena.run_id");
         assert_eq!(ARENA_LABEL, "lmhub.arena.arena_id");
+    }
+
+    #[test]
+    fn production_launch_spec_names_the_worker_and_spec_path() {
+        let spec = LaunchSpec::for_worker("run-1", "arena-1", "image:tag");
+        let expected: Vec<String> = ["arena", "worker", "--spec", "/work/spec.json"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(spec.command.as_deref(), Some(expected.as_slice()));
+        // This is the command Docker receives; the image entrypoint supplies
+        // the leading `lmhub-runner` binary.
+        assert_eq!(WORKER_SPEC_PATH, "/work/spec.json");
+    }
+
+    #[test]
+    fn dockerfile_has_an_explicit_worker_default_command() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docker/backend.Dockerfile");
+        let text = std::fs::read_to_string(&path).expect("backend Dockerfile is readable");
+        assert!(
+            text.lines()
+                .any(|line| line.trim() == "ENTRYPOINT [\"lmhub-runner\"]"),
+            "worker image must keep the lmhub-runner entrypoint"
+        );
+        assert!(
+            text.lines().any(|line| line.trim()
+                == "CMD [\"arena\", \"worker\", \"--spec\", \"/work/spec.json\"]"),
+            "worker image needs CMD [\"arena\", \"worker\", \"--spec\", \"/work/spec.json\"]"
+        );
     }
 }

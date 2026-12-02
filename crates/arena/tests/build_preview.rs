@@ -67,6 +67,7 @@ fn spec() -> RunSpecFile {
             command_timeout_secs: 10,
             build_timeout_secs: 600,
             screenshot_timeout_secs: 120,
+            work_max_bytes: 5 * 1024 * 1024 * 1024,
         },
         sandbox: RunSpecSandbox {
             allowed_commands: vec!["node".into()],
@@ -132,6 +133,24 @@ impl Screenshotter for FakeShots {
     async fn capture(&self, _request: &ScreenshotRequest<'_>) -> Result<Screenshots, String> {
         tokio::time::sleep(Duration::from_millis(5)).await;
         self.0.clone()
+    }
+}
+
+/// Build runner that deliberately outlives the 1 s disk-monitor tick so a
+/// tiny `workMaxBytes` can trip during the build phase.
+struct SlowInstallBuild;
+
+#[async_trait::async_trait]
+impl BuildRunner for SlowInstallBuild {
+    async fn install(&self, _ctx: &BuildContext) -> Result<BuildCommandResult, BuildError> {
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        Ok(result(Some(0), 7))
+    }
+
+    async fn build(&self, ctx: &BuildContext) -> Result<BuildCommandResult, BuildError> {
+        std::fs::create_dir_all(ctx.workspace.join("out")).unwrap();
+        std::fs::write(ctx.workspace.join("out/index.html"), "<html>ok</html>").unwrap();
+        Ok(result(Some(0), 11))
     }
 }
 
@@ -424,4 +443,44 @@ async fn dependency_check_is_public_and_never_fails_the_build() {
     )
     .unwrap();
     assert_eq!(private, result["dependencyCheck"]);
+}
+
+#[tokio::test]
+async fn work_disk_cap_cancels_the_run_and_records_a_terminal_error() {
+    let root = tempfile::tempdir().unwrap();
+    let mut spec = spec();
+    spec.limits.work_max_bytes = 1;
+    let spec_path = root.path().join("spec.json");
+    std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
+    run_worker_with_root_and_runners(
+        &spec_path,
+        root.path(),
+        WorkerRunners {
+            build: Arc::new(SlowInstallBuild),
+            screenshots: ok_shots(),
+            cancel: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let agent_log = std::fs::read_to_string(root.path().join("artifacts/agent/errors.log"))
+        .expect("agent errors.log");
+    assert!(
+        agent_log.contains("work_disk_limit"),
+        "terminal artifacts must record the disk cap: {agent_log}"
+    );
+    assert!(
+        agent_log.contains("1-byte soft cap"),
+        "the configured cap is reported: {agent_log}"
+    );
+    let result = public_result(root.path());
+    assert!(
+        result["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().unwrap_or("").contains("work_disk_limit")),
+        "public result errors carry the terminal disk failure: {result}"
+    );
 }

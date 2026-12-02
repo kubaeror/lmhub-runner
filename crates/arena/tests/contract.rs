@@ -49,7 +49,7 @@ fn fixture_events() -> Vec<RunEvent> {
         });
     }
     events.push(RunEvent::LlmResponse {
-        ts: "2026-12-01T12:05:59.000Z".into(),
+        ts: "2026-12-01T12:04:18.000Z".into(),
         turn: 18,
         duration_ms: 1000,
         usage_delta: Default::default(),
