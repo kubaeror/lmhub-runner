@@ -364,6 +364,13 @@ async fn screenshot_failure_keeps_the_build_successful_but_preview_unavailable()
         .unwrap()
         .next()
         .is_none());
+    let diagnostic = std::fs::read_to_string(export.join("private/preview-error.txt"))
+        .expect("private diagnostic");
+    assert!(diagnostic.contains("chromium crashed"), "{diagnostic}");
+    assert!(
+        !export.join("public/preview-error.txt").exists(),
+        "preview diagnostics must never be public"
+    );
 }
 
 #[tokio::test]
@@ -386,6 +393,12 @@ async fn non_static_output_makes_the_preview_unavailable_without_failing_the_run
     assert_eq!(result["previewAvailable"], false);
     let preview = root.path().join("artifacts/export/preview");
     assert!(std::fs::read_dir(preview).unwrap().next().is_none());
+    let diagnostic = std::fs::read_to_string(
+        root.path()
+            .join("artifacts/export/private/preview-error.txt"),
+    )
+    .expect("private preview diagnostic");
+    assert!(diagnostic.contains("server code"), "{diagnostic}");
 }
 
 struct ServerOutputBuild;
@@ -443,6 +456,13 @@ async fn dependency_check_is_public_and_never_fails_the_build() {
     )
     .unwrap();
     assert_eq!(private, result["dependencyCheck"]);
+    assert!(
+        !root
+            .path()
+            .join("artifacts/export/private/preview-error.txt")
+            .exists(),
+        "a successful preview must not leave a failure diagnostic"
+    );
 }
 
 #[tokio::test]

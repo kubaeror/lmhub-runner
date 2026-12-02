@@ -204,6 +204,8 @@ async fn run_worker_inner(
     ensure_contained(&work_root, &layout.workspace)?;
     ensure_contained(&work_root, &layout.home_dir)?;
     ensure_contained(&work_root, &layout.tmp_dir)?;
+    ensure_contained(&work_root, &layout.capture_dir)?;
+    ensure_contained(&work_root, &layout.screenshot_dir)?;
     ensure_contained(&work_root, &layout.store_dir)?;
     ensure_contained(&work_root, &layout.export_root)?;
 
@@ -233,6 +235,7 @@ async fn run_worker_inner(
         run_as_gid,
         home_dir: Some(layout.home_dir.clone()),
         tmp_dir: Some(layout.tmp_dir.clone()),
+        capture_dir: Some(layout.capture_dir.clone()),
     };
 
     let cancel = runners.cancel.clone().unwrap_or_default();
@@ -278,7 +281,15 @@ async fn run_worker_inner(
         sandbox,
     };
 
-    let outcome_result = execute(run_spec, Some(event_tx)).await;
+    let outcome_result = {
+        // Root file tools (write_file/create_directory) create workspace
+        // entries while the dropped agent UID must be able to edit them. With
+        // the default umask those entries would be 0644/0755 root-owned and
+        // unreadable to the agent (no DAC_OVERRIDE). The guard restores the
+        // process umask before build/screenshot/export packaging.
+        let _umask = UmaskGuard::world_writable();
+        execute(run_spec, Some(event_tx)).await
+    };
     match tokio::time::timeout(Duration::from_secs(2), &mut printer).await {
         Ok(_) => {}
         Err(_) => printer.abort(),
@@ -305,6 +316,7 @@ async fn run_worker_inner(
         store_dir: layout.store_dir.clone(),
         home_dir: layout.home_dir.clone(),
         tmp_dir: layout.tmp_dir.clone(),
+        capture_dir: layout.capture_dir.clone(),
         run_as_uid,
         run_as_gid,
         timeout: build_timeout,
@@ -321,6 +333,8 @@ async fn run_worker_inner(
             out_dir: &out_dir,
             preview_dir: &preview_dir,
             tmp_dir: &layout.tmp_dir,
+            capture_dir: &layout.capture_dir,
+            screenshot_dir: &layout.screenshot_dir,
             home_dir: &layout.home_dir,
             export_run_id: &spec.export_run_id,
             provider_id: &spec.provider_id,
@@ -544,6 +558,8 @@ struct WorkerLayout {
     workspace: PathBuf,
     home_dir: PathBuf,
     tmp_dir: PathBuf,
+    capture_dir: PathBuf,
+    screenshot_dir: PathBuf,
     store_dir: PathBuf,
     export_root: PathBuf,
 }
@@ -553,6 +569,11 @@ fn prepare_layout(work_root: &Path) -> Result<WorkerLayout, WorkerError> {
     create_private_dir(&artifacts)?;
     let agent_dir = artifacts.join("agent");
     create_private_dir(&agent_dir)?;
+    // Root-owned capture directory, separate from the agent-owned TMPDIR:
+    // the worker (root, no DAC_OVERRIDE) creates stdout/stderr files here
+    // before dropping the child to the agent UID.
+    let capture_dir = artifacts.join("capture");
+    create_private_dir(&capture_dir)?;
     let export_root = artifacts.join("export");
     create_private_dir(&export_root)?;
     create_private_dir(&export_root.join("private"))?;
@@ -563,6 +584,12 @@ fn prepare_layout(work_root: &Path) -> Result<WorkerLayout, WorkerError> {
     create_dir(&workspace)?;
     let home_dir = work_root.join(".home");
     let tmp_dir = work_root.join("tmp");
+    // Screenshot PNGs are written by the agent UID but read/removed by the
+    // root worker, which cannot traverse the agent-owned 0700 TMPDIR without
+    // DAC_OVERRIDE. This directory is root-owned 0777: agent-writable and
+    // root-readable, while captures/artifacts stay private 0700.
+    let screenshot_dir = work_root.join("screenshots");
+    create_dir(&screenshot_dir)?;
     create_dir(&home_dir)?;
     create_dir(&tmp_dir)?;
     // The image/volume seeds this shared store ahead of time (Task 2.3);
@@ -572,9 +599,13 @@ fn prepare_layout(work_root: &Path) -> Result<WorkerLayout, WorkerError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // The agent user must be able to reach its workspace, but not the
-        // sibling artifacts directory (0700).
-        let _ = std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o755));
+        // 0777 because two different identities write the same tree:
+        // the root worker's file tools (no DAC_OVERRIDE) and the agent UID.
+        // The worker sets umask 0000 for the agent phase so root-created
+        // files/dirs are 0666/0777 and the agent can edit them. The container
+        // and the 0700 artifacts directory remain the security boundary.
+        let _ = std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o777));
+        let _ = std::fs::set_permissions(&screenshot_dir, std::fs::Permissions::from_mode(0o777));
         for dir in [&home_dir, &tmp_dir] {
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
@@ -587,6 +618,8 @@ fn prepare_layout(work_root: &Path) -> Result<WorkerLayout, WorkerError> {
         workspace,
         home_dir,
         tmp_dir,
+        capture_dir,
+        screenshot_dir,
         store_dir,
         export_root,
     })
@@ -723,6 +756,45 @@ fn effective_uid() -> u32 {
 fn effective_uid() -> u32 {
     // No uid concept outside Unix; never claim root.
     u32::MAX
+}
+
+/// Temporarily set the process umask for the agent phase.
+///
+/// Root-created workspace files/dirs must be editable by the dropped agent
+/// UID without `DAC_OVERRIDE`: 0666 files and 0777 directories inside the
+/// isolated container. The previous mask is restored before build/screenshot/
+/// export packaging so private worker artifacts keep their normal modes (and
+/// their directories are explicitly 0700).
+struct UmaskGuard {
+    #[cfg(unix)]
+    previous: libc::mode_t,
+}
+
+impl UmaskGuard {
+    fn world_writable() -> Self {
+        #[cfg(unix)]
+        {
+            // SAFETY: umask(2) is process-global but has no memory-safety
+            // requirements; the worker is single-run per process in production.
+            let previous = unsafe { libc::umask(0) };
+            Self { previous }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            // Restore the pre-agent mask so private artifacts are not created
+            // world-writable.
+            libc::umask(self.previous);
+        }
+    }
 }
 
 fn agent_identity(spec: &RunSpecFile) -> (Option<u32>, Option<u32>) {
@@ -1558,6 +1630,42 @@ mod tests {
         let inside = root.path().join("workspace");
         std::fs::create_dir(&inside).unwrap();
         assert!(ensure_contained(root.path(), &inside).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_keeps_workspace_shared_and_private_dirs_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let layout = prepare_layout(root.path()).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode(&layout.workspace),
+            0o777,
+            "root file tools and the agent both write the workspace without DAC_OVERRIDE"
+        );
+        assert_eq!(
+            mode(&layout.screenshot_dir),
+            0o777,
+            "the agent writes PNGs that the root worker must read/remove"
+        );
+        for path in [
+            &layout.home_dir,
+            &layout.tmp_dir,
+            &layout.capture_dir,
+            &layout.agent_dir,
+            &layout.export_root,
+        ] {
+            assert_eq!(mode(path), 0o700, "{} must stay private", path.display());
+        }
+        assert_eq!(
+            mode(&root.path().join("artifacts")),
+            0o700,
+            "artifacts must stay private"
+        );
+        assert!(layout
+            .capture_dir
+            .starts_with(root.path().join("artifacts")));
     }
 
     #[test]

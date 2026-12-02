@@ -167,6 +167,19 @@ pub enum PreviewStatus {
     Unavailable,
 }
 
+impl PreviewStatus {
+    /// Stable snake_case wire name used in private diagnostics and result
+    /// mapping.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotRun => "not_run",
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
 /// Upload/reconciliation state for a finished run's artifacts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

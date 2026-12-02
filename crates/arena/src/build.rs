@@ -61,6 +61,10 @@ pub struct BuildContext {
     pub store_dir: PathBuf,
     pub home_dir: PathBuf,
     pub tmp_dir: PathBuf,
+    /// Root-owned directory for stdout/stderr captures (see
+    /// [`ToolRuntime`](lmhub_sandbox::ToolRuntime)); separate from the
+    /// agent-owned `tmp_dir`.
+    pub capture_dir: PathBuf,
     pub run_as_uid: Option<u32>,
     pub run_as_gid: Option<u32>,
     pub timeout: Duration,
@@ -262,13 +266,27 @@ pub struct SandboxBuildRunner;
 #[async_trait]
 impl BuildRunner for SandboxBuildRunner {
     async fn install(&self, ctx: &BuildContext) -> Result<BuildCommandResult, BuildError> {
-        self.run(ctx, ctx.install_argv(), "install", "arena-install")
-            .await
+        self.run(
+            ctx,
+            ctx.install_argv(),
+            "install",
+            "arena-install",
+            lmhub_sandbox::proc::CommandLimits::worker(),
+        )
+        .await
     }
 
     async fn build(&self, ctx: &BuildContext) -> Result<BuildCommandResult, BuildError> {
-        self.run(ctx, ctx.build_argv(), "build", "arena-build")
-            .await
+        self.run(
+            ctx,
+            ctx.build_argv(),
+            "build",
+            "arena-build",
+            // Next.js/Turbopack needs more virtual address space than the
+            // install; the 4 GiB container cgroup still bounds real memory.
+            lmhub_sandbox::proc::CommandLimits::build(),
+        )
+        .await
     }
 }
 
@@ -279,6 +297,7 @@ impl SandboxBuildRunner {
         argv: Vec<String>,
         stage: &'static str,
         out_id: &str,
+        limits: lmhub_sandbox::proc::CommandLimits,
     ) -> Result<BuildCommandResult, BuildError> {
         let extra_env = build_env();
         let execute = lmhub_sandbox::proc::run_fixed_command(
@@ -286,6 +305,7 @@ impl SandboxBuildRunner {
             &ctx.workspace,
             &ctx.workspace,
             &ctx.tmp_dir,
+            &ctx.capture_dir,
             &ctx.home_dir,
             ctx.timeout,
             out_id,
@@ -293,7 +313,7 @@ impl SandboxBuildRunner {
             ctx.run_as_uid,
             ctx.run_as_gid,
             &extra_env,
-            lmhub_sandbox::proc::CommandLimits::worker(),
+            limits,
         );
         tokio::pin!(execute);
         let outcome = tokio::select! {
@@ -604,6 +624,7 @@ mod tests {
             store_dir: root.join(".pnpm-store"),
             home_dir: root.join(".home"),
             tmp_dir: root.join("tmp"),
+            capture_dir: root.join("capture"),
             run_as_uid: None,
             run_as_gid: None,
             timeout: Duration::from_secs(30),
@@ -865,6 +886,7 @@ mod tests {
             store_dir: PathBuf::from("/work/.pnpm-store"),
             home_dir: PathBuf::from("/work/.home"),
             tmp_dir: PathBuf::from("/work/tmp"),
+            capture_dir: PathBuf::from("/work/artifacts/capture"),
             run_as_uid: Some(1001),
             run_as_gid: Some(1001),
             timeout: Duration::from_secs(30),

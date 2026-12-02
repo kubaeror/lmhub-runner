@@ -711,6 +711,7 @@ async fn agent_commands_cannot_write_artifacts_when_root() {
             run_as_gid: Some(1001),
             home_dir: None,
             tmp_dir: None,
+            capture_dir: None,
         },
     )
     .unwrap();
@@ -775,6 +776,7 @@ async fn agent_commands_can_write_configured_home_and_tmpdir_when_root() {
             run_as_gid: Some(1001),
             home_dir: Some(home.clone()),
             tmp_dir: Some(tmp.clone()),
+            capture_dir: None,
         },
     )
     .unwrap();

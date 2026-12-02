@@ -8,7 +8,12 @@
 //! - cwd is the workspace jail root;
 //! - every command has a timeout; on expiry the whole process group is
 //!   killed (children included);
-//! - stdout/stderr are captured to files inside the workspace `.tmp`.
+//! - stdout/stderr are captured to files in an explicit capture directory.
+//!   The runner's default is the workspace `.tmp`; the arena worker passes a
+//!   separate root-owned 0700 directory so the (root) worker can create
+//!   captures even when the child's agent-owned `TMPDIR` is 0700. The child
+//!   still receives the agent-owned tmp directory as `TMPDIR`; captures are
+//!   inherited file descriptors, not paths the child needs to open.
 
 use lmhub_core::{CoreError, Result};
 use std::path::{Path, PathBuf};
@@ -28,21 +33,62 @@ pub struct CommandOutcome {
 /// Resource limits installed in the child before exec.
 ///
 /// Agent tool commands keep the historical 2 GiB / 64 MiB / 1024 limits; the
-/// worker's fixed build and screenshot commands opt into
-/// [`CommandLimits::worker`] (4 GiB / 512 MiB / 4096) so Next.js and Chromium
-/// are not starved by limits meant for model-issued commands.
+/// worker's fixed commands opt into [`CommandLimits::worker`] (install) and
+/// [`CommandLimits::build`] (Next.js) so they are not starved by limits meant
+/// for model-issued commands.
+///
+/// Screenshots use [`CommandLimits::screenshot`]: Chromium reserves a very
+/// large *virtual* address space (several GiB of mappings before it starts),
+/// so an `RLIMIT_AS` tuned for a build makes it crash with SIGTRAP. The
+/// screenshot command therefore leaves `RLIMIT_AS` unlimited and relies on
+/// the container memory cgroup (`--memory 4g`) as the real memory bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandLimits {
+    /// `RLIMIT_AS`; `0` means "leave the inherited limit alone" (unlimited in
+    /// the worker container).
     pub address_space_bytes: u64,
     pub file_size_bytes: u64,
     pub open_files: u64,
 }
 
 impl CommandLimits {
-    /// Limits for fixed worker build/screenshot commands.
+    /// Limits for the fixed offline `pnpm install` command.
+    ///
+    /// Install is a small metadata/hardlink pass and fits in the historical
+    /// 4 GiB address-space guard. The container's 4 GiB memory cgroup remains
+    /// the real memory bound; [`Self::build`] uses a larger guard because
+    /// Next.js/Turbopack does not fit here.
     pub const fn worker() -> Self {
         Self {
             address_space_bytes: 4 * 1024 * 1024 * 1024,
+            file_size_bytes: 512 * 1024 * 1024,
+            open_files: 4096,
+        }
+    }
+
+    /// Limits for the fixed `pnpm build` command.
+    ///
+    /// `next build` intermittently aborts with a Rust `memory allocation
+    /// failed` under a 4 GiB `RLIMIT_AS` even when the cgroup did not
+    /// OOM-kill anything (Turbopack's Rust SWC workers reserve large
+    /// mappings). 8 GiB keeps the finite guard while making the trusted
+    /// offline build deterministic; the 4 GiB memory cgroup remains the real
+    /// memory bound.
+    pub const fn build() -> Self {
+        Self {
+            address_space_bytes: 8 * 1024 * 1024 * 1024,
+            file_size_bytes: 512 * 1024 * 1024,
+            open_files: 4096,
+        }
+    }
+
+    /// Limits for the trusted Playwright/Chromium screenshot command.
+    ///
+    /// Address space is deliberately unlimited (see the type docs); the file
+    /// size and open-file caps still contain a runaway capture.
+    pub const fn screenshot() -> Self {
+        Self {
+            address_space_bytes: 0,
             file_size_bytes: 512 * 1024 * 1024,
             open_files: 4096,
         }
@@ -143,8 +189,9 @@ fn resolve_fixed_binary(program: &str) -> Result<PathBuf> {
 
 /// Run one allowlisted command inside the workspace.
 ///
-/// `out_id` must be unique per invocation; capture files land in `tmp_dir`.
-/// When [`crate::runtime::SandboxRuntime::Bwrap`] is active the command runs
+/// `out_id` must be unique per invocation; capture files land in
+/// `capture_dir` (the child's `TMPDIR` is still `tmp_dir`). When
+/// [`crate::runtime::SandboxRuntime::Bwrap`] is active the command runs
 /// inside bubblewrap (user/pid/ipc/uts namespaces, read-only system dirs,
 /// writable workspace only); otherwise it runs directly with rlimits +
 /// seccomp as the isolation layer.
@@ -159,6 +206,7 @@ pub async fn run_allowlisted(
     jail_root: &Path,
     cwd: &Path,
     tmp_dir: &Path,
+    capture_dir: &Path,
     home_dir: &Path,
     timeout: Duration,
     out_id: &str,
@@ -173,6 +221,7 @@ pub async fn run_allowlisted(
         jail_root,
         cwd,
         tmp_dir,
+        capture_dir,
         home_dir,
         timeout,
         out_id,
@@ -198,6 +247,7 @@ pub async fn run_fixed_command(
     jail_root: &Path,
     cwd: &Path,
     tmp_dir: &Path,
+    capture_dir: &Path,
     home_dir: &Path,
     timeout: Duration,
     out_id: &str,
@@ -208,8 +258,20 @@ pub async fn run_fixed_command(
     limits: CommandLimits,
 ) -> Result<CommandOutcome> {
     run_internal(
-        argv, None, jail_root, cwd, tmp_dir, home_dir, timeout, out_id, runtime, run_as_uid,
-        run_as_gid, extra_env, limits,
+        argv,
+        None,
+        jail_root,
+        cwd,
+        tmp_dir,
+        capture_dir,
+        home_dir,
+        timeout,
+        out_id,
+        runtime,
+        run_as_uid,
+        run_as_gid,
+        extra_env,
+        limits,
     )
     .await
 }
@@ -221,6 +283,7 @@ async fn run_internal(
     jail_root: &Path,
     cwd: &Path,
     tmp_dir: &Path,
+    capture_dir: &Path,
     home_dir: &Path,
     timeout: Duration,
     out_id: &str,
@@ -246,9 +309,10 @@ async fn run_internal(
     };
 
     std::fs::create_dir_all(tmp_dir)?;
+    std::fs::create_dir_all(capture_dir)?;
     std::fs::create_dir_all(home_dir)?;
-    let stdout_path = tmp_dir.join(format!("{out_id}.out"));
-    let stderr_path = tmp_dir.join(format!("{out_id}.err"));
+    let stdout_path = capture_dir.join(format!("{out_id}.out"));
+    let stderr_path = capture_dir.join(format!("{out_id}.err"));
     let stdout_file = create_capture_file(&stdout_path)?;
     let stderr_file = create_capture_file(&stderr_path)?;
 
@@ -550,6 +614,15 @@ fn terminate_group(pid: u32) {
 
 #[cfg(unix)]
 fn set_rlimit(resource: u64, value: u64) {
+    // `0` means "unlimited" for the caller and "leave the inherited limit
+    // alone" here. Raising a soft limit above the inherited hard limit would
+    // fail anyway, and the container's memory cgroup is the real bound for
+    // Chromium. Keeping the inherited (unlimited) value avoids turning
+    // `CommandLimits::screenshot()` into a surprise crash under a host that
+    // already caps RLIMIT_AS.
+    if value == 0 {
+        return;
+    }
     let limit = libc::rlimit {
         rlim_cur: value,
         rlim_max: value,
@@ -830,6 +903,7 @@ mod tests {
             dir,
             dir,
             &dir.join("t"),
+            &dir.join("c"),
             &dir.join("h"),
             timeout,
             id,
@@ -850,6 +924,7 @@ mod tests {
             tmp.path(),
             tmp.path(),
             &tmp.path().join("t"),
+            &tmp.path().join("c"),
             &tmp.path().join("h"),
             Duration::from_secs(5),
             "x1",
@@ -876,6 +951,7 @@ mod tests {
             tmp.path(),
             tmp.path(),
             &tmp.path().join("t"),
+            &tmp.path().join("c"),
             &tmp.path().join("h"),
             Duration::from_secs(5),
             "x1b",
@@ -941,6 +1017,7 @@ mod tests {
             tmp.path(),
             tmp.path(),
             &tmp.path().join("t"),
+            &tmp.path().join("c"),
             &home,
             Duration::from_secs(30),
             "x2b",
@@ -978,6 +1055,7 @@ mod tests {
             tmp.path(),
             tmp.path(),
             tmp.path(),
+            tmp.path(),
             &home,
             Duration::from_secs(5),
             "cap",
@@ -1000,6 +1078,7 @@ mod tests {
         symlink(&target, tmp.path().join("cap2.err")).unwrap();
         let error = run_fixed_command(
             &["node".to_string(), "--version".to_string()],
+            tmp.path(),
             tmp.path(),
             tmp.path(),
             tmp.path(),
@@ -1036,6 +1115,7 @@ mod tests {
             tmp.path(),
             tmp.path(),
             &tmp.path().join("t"),
+            &tmp.path().join("c"),
             &tmp.path().join("h"),
             Duration::from_secs(30),
             "x2c",
@@ -1058,6 +1138,168 @@ mod tests {
         assert!(line("Max address space").contains("4294967296"), "{limits}");
         assert!(line("Max file size").contains("536870912"), "{limits}");
         assert!(line("Max open files").contains("4096"), "{limits}");
+    }
+
+    #[test]
+    fn screenshot_limits_leave_address_space_unlimited_with_bounded_files() {
+        let limits = CommandLimits::screenshot();
+        assert_eq!(limits.address_space_bytes, 0);
+        assert_eq!(limits.file_size_bytes, 512 * 1024 * 1024);
+        assert_eq!(limits.open_files, 4096);
+        assert_ne!(
+            limits,
+            CommandLimits::worker(),
+            "the build limits must not be reused for Chromium"
+        );
+    }
+
+    #[test]
+    fn build_limits_keep_a_finite_address_space_above_chromium_and_turbopack() {
+        let build = CommandLimits::build();
+        assert_eq!(build.address_space_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(build.file_size_bytes, 512 * 1024 * 1024);
+        assert_eq!(build.open_files, 4096);
+        assert!(
+            build.address_space_bytes > CommandLimits::worker().address_space_bytes,
+            "Next.js/Turbopack aborts under the install 4 GiB RLIMIT_AS"
+        );
+    }
+
+    #[tokio::test]
+    async fn screenshot_limits_do_not_lower_the_inherited_address_space() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let out = run_fixed_command(
+            &[
+                "node".to_string(),
+                "-e".to_string(),
+                "console.log(require('fs').readFileSync('/proc/self/limits', 'utf8'))".to_string(),
+            ],
+            tmp.path(),
+            tmp.path(),
+            &tmp.path().join("t"),
+            &tmp.path().join("c"),
+            &tmp.path().join("h"),
+            Duration::from_secs(30),
+            "x2d",
+            &SandboxRuntime::Legacy,
+            None,
+            None,
+            &[],
+            CommandLimits::screenshot(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        let limits = read_capture_tail(&out.stdout_path, 10_000);
+        let line = limits
+            .lines()
+            .find(|line| line.starts_with("Max address space"))
+            .unwrap_or_else(|| panic!("missing address-space limit: {limits}"));
+        if !line.contains("unlimited") {
+            let value: u64 = line
+                .split_whitespace()
+                .find_map(|word| word.parse().ok())
+                .unwrap_or(0);
+            assert!(
+                value > 8 * 1024 * 1024 * 1024,
+                "screenshot RLIMIT_AS must not confine Chromium: {line}"
+            );
+        }
+        assert!(
+            line_for(&limits, "Max file size").contains("536870912"),
+            "{limits}"
+        );
+        assert!(
+            line_for(&limits, "Max open files").contains("4096"),
+            "{limits}"
+        );
+    }
+
+    fn line_for<'a>(limits: &'a str, prefix: &str) -> &'a str {
+        limits
+            .lines()
+            .find(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix}: {limits}"))
+    }
+
+    /// The worker runs as root without `DAC_OVERRIDE`: its capture directory
+    /// must be root-owned 0700 while the child's `TMPDIR` is agent-owned 0700.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn captures_are_created_outside_an_agent_owned_tmpdir() {
+        use std::os::unix::fs::{chown, PermissionsExt};
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .map(|out| !out.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let workspace = root.path().join("workspace");
+        let tmp_dir = root.path().join("tmp");
+        let capture_dir = root.path().join("capture");
+        let home_dir = root.path().join("home");
+        for dir in [&workspace, &tmp_dir, &capture_dir, &home_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o777)).unwrap();
+        for dir in [&workspace, &tmp_dir, &home_dir] {
+            chown(dir, Some(1001), Some(1001)).unwrap();
+        }
+        for dir in [&tmp_dir, &capture_dir, &home_dir] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let out = run_fixed_command(
+            &["node".to_string(), "--version".to_string()],
+            &workspace,
+            &workspace,
+            &tmp_dir,
+            &capture_dir,
+            &home_dir,
+            Duration::from_secs(30),
+            "split-capture",
+            &SandboxRuntime::Legacy,
+            Some(1001),
+            Some(1001),
+            &[],
+            CommandLimits::worker(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(0),
+            "root must create captures without DAC_OVERRIDE: {}",
+            read_capture_tail(&out.stderr_path, 4_000)
+        );
+        assert!(
+            out.stdout_path.starts_with(&capture_dir),
+            "capture left the root-owned directory: {}",
+            out.stdout_path.display()
+        );
+        assert!(out.stdout_bytes > 0, "node --version produced no output");
+        assert_eq!(
+            std::fs::metadata(&capture_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(
+            std::fs::read_dir(&tmp_dir).unwrap().next().is_none(),
+            "the root worker must not write captures into the agent TMPDIR"
+        );
     }
 
     #[tokio::test]
@@ -1257,6 +1499,7 @@ mod tests {
             tmp.path(),
             tmp.path(),
             &tmp.path().join("t"),
+            &tmp.path().join("c"),
             &tmp.path().join("h"),
             Duration::from_secs(30),
             "x7",

@@ -11,6 +11,7 @@
 //! private/build.log
 //! private/install.log
 //! private/dependency-check.json
+//! private/preview-error.txt      (only when preview packaging failed)
 //! public/result.json
 //! public/preview-desktop.png     (only when the preview is available)
 //! public/preview-mobile.png
@@ -47,6 +48,8 @@ pub const DEFAULT_SOURCE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_PREVIEW_MAX_BYTES: u64 = 200 * 1024 * 1024;
 /// Cap for `build.log` / `install.log`.
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// Cap for the private `preview-error.txt` diagnostic.
+pub const PREVIEW_ERROR_MAX_BYTES: u64 = 64 * 1024;
 
 const EXCLUDED_DIRS: &[&str] = &[
     "node_modules",
@@ -61,6 +64,19 @@ const EXCLUDED_DIRS: &[&str] = &[
     ".home",
     ".tmp",
 ];
+
+/// Linux core dumps (`core`, `core.<pid>`) are crash debris, not source.
+///
+/// A build abort under `RLIMIT_AS` can leave a multi-hundred-MiB core file in
+/// the workspace; archiving it makes a failed build lose its terminal
+/// artifacts to `source_too_large`. Only the numeric-pid form is skipped so a
+/// legitimate `core.ts`/`core.md` file is still exported.
+fn is_core_dump_name(name: &str) -> bool {
+    name == "core"
+        || name
+            .strip_prefix("core.")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+}
 
 /// One source file recorded in `artifact-manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -890,6 +906,10 @@ fn collect_source_files(workspace: &Path) -> Result<Vec<PlannedSourceFile>, Expo
                 // Sockets, FIFOs and device nodes are not source.
                 continue;
             }
+            if is_core_dump_name(&name) {
+                tracing::warn!(path = %entry.path().display(), "skipping core dump in source archive");
+                continue;
+            }
             if name.starts_with(".env") || EXCLUDED_DIRS.contains(&name.as_str()) {
                 continue;
             }
@@ -1313,6 +1333,19 @@ fn package_export_with_observer(
         conversation_text.as_bytes(),
     )?;
 
+    // Private preview diagnostics: the public result only says
+    // `previewAvailable=false`, so operators need the actual reason. This file
+    // is redacted/capped and lives beside the other private logs; it is never
+    // copied to the public tree.
+    let preview_error_text = request
+        .preview
+        .error
+        .as_deref()
+        .map(|error| preview_error_document(request.preview.status, error));
+    if let Some(text) = &preview_error_text {
+        write_bytes(&private_dir.join("preview-error.txt"), text.as_bytes())?;
+    }
+
     // ---- preview: validated tar first, manifest marker last ---------------
     let preview_target = preview_dir.join("preview.tar.gz");
     let mut preview_ready = request.preview.available();
@@ -1367,6 +1400,9 @@ fn package_export_with_observer(
                 .map_err(|e| ExportError::InvalidEvents(e.to_string()))?,
         )?;
         scan_text_artifact("conversation.json", &conversation_text)?;
+        if let Some(text) = &preview_error_text {
+            scan_text_artifact("preview-error.txt", text)?;
+        }
         Ok(())
     };
     if let Err(error) = scans() {
@@ -1564,6 +1600,17 @@ fn pretty_json<T: Serialize>(value: &T) -> Result<String, ExportError> {
     Ok(text)
 }
 
+/// Redacted, size-capped private preview diagnostic.
+///
+/// The error can embed Chromium/Playwright output; registered secrets must be
+/// scrubbed before it reaches disk and the text is capped so a hostile/large
+/// driver error cannot fill the private tree.
+fn preview_error_document(status: crate::types::PreviewStatus, error: &str) -> String {
+    let text = format!("previewStatus: {}\nerror: {}\n", status.as_str(), error);
+    let scrubbed = lmhub_core::redact::scrub(&text);
+    truncate_utf8_bytes(&scrubbed, PREVIEW_ERROR_MAX_BYTES)
+}
+
 fn truncate_utf8_bytes(text: &str, max_bytes: u64) -> String {
     let max = max_bytes as usize;
     if text.len() <= max {
@@ -1733,13 +1780,18 @@ mod tests {
         std::fs::write(ws.join(".env.d/secret"), "x").unwrap();
         std::fs::write(ws.join(".env"), "SECRET=1").unwrap();
         std::fs::write(ws.join(".env.local"), "SECRET=2").unwrap();
+        // Crash debris from a failed build is never source; a normal
+        // `core.ts` file still is.
+        std::fs::write(ws.join("core"), vec![0u8; 32]).unwrap();
+        std::fs::write(ws.join("core.1234"), vec![0u8; 32]).unwrap();
+        std::fs::write(ws.join("core.ts"), "export const core = 1;").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(ws.join("src/main.ts"), ws.join("link.ts")).unwrap();
 
         let dest = dir.path().join("source.tar.gz");
         let archive = write_source_archive(&ws, &dest, DEFAULT_SOURCE_MAX_BYTES).unwrap();
         let paths: Vec<&str> = archive.entries.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(paths, ["package.json", "src/main.ts"]);
+        assert_eq!(paths, ["core.ts", "package.json", "src/main.ts"]);
         let mut sorted: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
         sorted.sort();
         assert_eq!(sorted, paths);
@@ -2174,6 +2226,17 @@ mod tests {
         assert!(report.public_dir.join("result.json").is_file());
         assert!(report.result.preview_available);
         assert_eq!(report.result.dependency_check, DependencyCheck::default());
+    }
+
+    #[test]
+    fn preview_error_diagnostic_is_redacted_and_capped() {
+        const SECRET: &str = "preview-error-secret-9f3a";
+        lmhub_core::redact::register_extra(SECRET);
+        let error = format!("{SECRET}\n{}", "x".repeat(PREVIEW_ERROR_MAX_BYTES as usize));
+        let text = preview_error_document(crate::types::PreviewStatus::Failed, &error);
+        assert!(!text.contains(SECRET), "private diagnostic leaked a secret");
+        assert!(text.len() as u64 <= PREVIEW_ERROR_MAX_BYTES);
+        assert!(text.starts_with("previewStatus: failed\nerror: "), "{text}");
     }
 
     fn spec_file() -> RunSpecFile {

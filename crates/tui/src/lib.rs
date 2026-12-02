@@ -557,6 +557,7 @@ fn build_agent_spec(state: &State, run_id: u64) -> Option<lmhub_agent::RunSpec> 
             run_as_gid: None,
             home_dir: None,
             tmp_dir: None,
+            capture_dir: None,
         },
     })
 }

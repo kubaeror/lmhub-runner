@@ -16,6 +16,24 @@ files, source maps, `.env*`, `node_modules`, server bundles and a plain
 `README.md`/`source.txt` are rejected, and the preview is marked unavailable
 rather than silently published.
 
+## Private preview diagnostics
+
+A failed preview never changes the public `success`/`buildStatus`; the public
+result only contains `previewAvailable=false`. To keep operators able to tell a
+Chromium crash from a non-static build, the worker writes
+`private/preview-error.txt` (redacted and capped at 64 KiB) whenever
+`PreviewArtifacts.error` is set. It lives beside the other private logs, is
+secret-scanned, and is never copied into `public/`.
+
+## Source archive crash debris
+
+`source.tar.gz` excludes dependency/build trees (`node_modules`, `.next`,
+`out`, ...), env files and symlinks. It also skips Linux core dumps named
+`core` or `core.<pid>`: a build abort can leave a multi-hundred-MiB core file
+in the workspace, and archiving it would fail the export with
+`source_too_large` and lose the terminal artifacts. Other names such as
+`core.ts` remain normal source.
+
 ## Unknown pricing
 
 `costUsd` is `null` when pricing is unknown. It is never fabricated as `0`.
