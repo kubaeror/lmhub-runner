@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arena.lmhub.local/schema/stats.v2.schema.json",
+  "title": "lmhub arena public stats.json (schema v2)",
+  "description": "Checked-in mirror of crates/arena/src/types.rs ArenaStatsV2. Cost rows are camelCase; TPS rows are snake_case. Unknown costs are null, never 0.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["generatedAt", "cost", "tps"],
+  "properties": {
+    "generatedAt": {
+      "type": "string"
+    },
+    "cost": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "model",
+          "runs",
+          "successes",
+          "successRate",
+          "totalCost",
+          "costPerSuccess",
+          "avgCostPerRun",
+          "totalTokens"
+        ],
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "runs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "successes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "successRate": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "totalCost": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "costPerSuccess": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "avgCostPerRun": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "totalTokens": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "tps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["model_id", "run_count"],
+        "properties": {
+          "model_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider_id": {
+            "type": "string"
+          },
+          "avg_tps": {
+            "type": "number",
+            "minimum": 0
+          },
+          "max_tps": {
+            "type": "number",
+            "minimum": 0
+          },
+          "avg_cache_hit_rate": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "run_count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "observability": {
+      "type": "object"
+    }
+  }
+}

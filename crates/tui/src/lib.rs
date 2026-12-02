@@ -533,6 +533,9 @@ fn build_agent_spec(state: &State, run_id: u64) -> Option<lmhub_agent::RunSpec> 
         system_prompt: run.system_prompt.clone(),
         task: run.task.clone(),
         output_base: state.output_base.clone(),
+        run_dir: None,
+        workspace_dir: None,
+        run_id: None,
         pricing: run.pricing_ctx.clone(),
         enable_prompt_cache: true,
         max_turns: state.config.max_turns,
@@ -550,6 +553,10 @@ fn build_agent_spec(state: &State, run_id: u64) -> Option<lmhub_agent::RunSpec> 
             allow_legacy_commands: state.config.legacy_commands_allowed(),
             walk_max_depth: state.config.walk_max_depth as usize,
             walk_max_entries: state.config.walk_max_entries as usize,
+            run_as_uid: None,
+            run_as_gid: None,
+            home_dir: None,
+            tmp_dir: None,
         },
     })
 }

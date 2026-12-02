@@ -1,0 +1,25 @@
+{
+  "generatedAt": "2026-12-01T12:10:00.000Z",
+  "cost": [
+    {
+      "model": "gpt-5.5",
+      "runs": 1,
+      "successes": 1,
+      "successRate": 1.0,
+      "totalCost": 0.42,
+      "costPerSuccess": 0.42,
+      "avgCostPerRun": 0.42,
+      "totalTokens": 138000
+    }
+  ],
+  "tps": [
+    {
+      "model_id": "gpt-5.5",
+      "name": "gpt-5.5",
+      "avg_tps": 69.4981,
+      "max_tps": 69.4981,
+      "avg_cache_hit_rate": 0.3333,
+      "run_count": 1
+    }
+  ]
+}

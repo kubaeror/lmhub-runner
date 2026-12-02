@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 2,
+  "status": "completed",
+  "runId": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+  "provider": "openai",
+  "providerType": "openai",
+  "family": "GPT",
+  "model": "gpt-5.5",
+  "reasoning": "high",
+  "startedAt": "2026-12-01T12:00:00.000Z",
+  "finishedAt": "2026-12-01T12:04:19.000Z",
+  "durationMs": 259000,
+  "tokens": {
+    "input": 120000,
+    "output": 18000,
+    "reasoning": null,
+    "cacheRead": 40000,
+    "cacheWrite": null,
+    "total": 138000,
+    "cacheHitRatio": 0.3333
+  },
+  "performance": {
+    "tokensPerSecond": 70.04,
+    "llmRequests": 18,
+    "avgLlmRequestMs": 14388,
+    "maxLlmRequestMs": 21000
+  },
+  "toolCalls": {
+    "total": 12,
+    "successful": 11,
+    "failed": 1,
+    "successRatio": 0.9167,
+    "failureRatio": 0.0833
+  },
+  "cache": {
+    "enabled": true,
+    "providerCacheSupported": true,
+    "providerCacheUsed": true
+  },
+  "pricing": {
+    "source": "models.dev",
+    "fetchedAt": "2026-12-01T00:00:00.000Z",
+    "snapshotVersion": "fixture",
+    "inputPerMillionTokensUsd": 1.1,
+    "outputPerMillionTokensUsd": 4.4,
+    "cacheReadPerMillionTokensUsd": 0.11,
+    "cacheWritePerMillionTokensUsd": null,
+    "inputUsd": 0.132,
+    "outputUsd": 0.0792,
+    "cacheReadUsd": 0.0044,
+    "cacheWriteUsd": null,
+    "totalUsd": 0.42
+  },
+  "errors": {
+    "count": 1,
+    "logPath": "errors.log"
+  },
+  "warningsCount": 2
+}

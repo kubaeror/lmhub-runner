@@ -1,0 +1,35 @@
+{
+  "generatedAt": "2026-12-01T12:10:00.000Z",
+  "runs": [
+    {
+      "scenarioTs": "website_2026-12-01T12-00-00-000Z",
+      "scenario": "website",
+      "syncedAt": "2026-12-01T12:10:00.000Z",
+      "stale": false,
+      "syncAttempts": 0,
+      "taskPrompt": "Build a website from scratch.",
+      "promptSha256": "67661bd67f0b240478593a2d715c79a292bf5a5e98b35afa8dc48963592719a6",
+      "models": [
+        {
+          "model": "gpt-5.5",
+          "modelId": "gpt-5.5",
+          "dir": "openai/gpt-5.5",
+          "slug": "openai~gpt-5.5",
+          "startedAt": "2026-12-01T12:00:00.000Z",
+          "endedAt": "2026-12-01T12:06:00.000Z",
+          "status": "completed",
+          "turns": 18,
+          "tokensIn": 120000,
+          "tokensOut": 18000,
+          "cost": 0.42,
+          "durationMs": 360000,
+          "success": true,
+          "buildStatus": "success",
+          "previewAvailable": true,
+          "agentStatus": "completed",
+          "toolCallsFailed": 1
+        }
+      ]
+    }
+  ]
+}

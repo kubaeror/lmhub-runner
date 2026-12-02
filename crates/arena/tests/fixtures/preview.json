@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "runId": "website_2026-12-01T12-00-00-000Z",
+  "model": "openai/gpt-5.5",
+  "task": "website",
+  "staticExport": true,
+  "entry": "index.html",
+  "routes": ["/"],
+  "builtAt": "2026-12-01T12:04:00.000Z",
+  "build": {
+    "status": "success",
+    "exitCode": 0,
+    "buildMs": 51000
+  },
+  "sourceSha256": "8a3c7d2e1f0f7c1b2a6d8c4b0f1e2d3c4b5a69788796a5b4c3d2e1f0f7c1b2a6",
+  "previewSha256": "1b2a6d8c4b0f1e2d3c4b5a69788796a5b4c3d2e1f0f7c1b2a6d8c4b0f1e2d3c4",
+  "sizeBytes": 1234567
+}

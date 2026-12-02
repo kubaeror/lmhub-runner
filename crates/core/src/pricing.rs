@@ -33,7 +33,11 @@ impl ModelPricing {
 }
 
 /// A resolved price plus its provenance, recorded verbatim in statistics.json.
-#[derive(Debug, Clone)]
+///
+/// `Deserialize` is pulled forward from the LLM-proxy task: the worker spec
+/// carries this value so the worker computes cost identically to the backend
+/// without re-resolving the catalog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PricingContext {
     pub pricing: ModelPricing,
     /// Catalog source, e.g. `"models.dev"`.

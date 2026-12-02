@@ -25,9 +25,60 @@ pub struct CommandOutcome {
     pub stderr_bytes: u64,
 }
 
+/// Resource limits installed in the child before exec.
+///
+/// Agent tool commands keep the historical 2 GiB / 64 MiB / 1024 limits; the
+/// worker's fixed build and screenshot commands opt into
+/// [`CommandLimits::worker`] (4 GiB / 512 MiB / 4096) so Next.js and Chromium
+/// are not starved by limits meant for model-issued commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandLimits {
+    pub address_space_bytes: u64,
+    pub file_size_bytes: u64,
+    pub open_files: u64,
+}
+
+impl CommandLimits {
+    /// Limits for fixed worker build/screenshot commands.
+    pub const fn worker() -> Self {
+        Self {
+            address_space_bytes: 4 * 1024 * 1024 * 1024,
+            file_size_bytes: 512 * 1024 * 1024,
+            open_files: 4096,
+        }
+    }
+}
+
+impl Default for CommandLimits {
+    fn default() -> Self {
+        Self {
+            address_space_bytes: 2 * 1024 * 1024 * 1024,
+            file_size_bytes: 64 * 1024 * 1024,
+            open_files: 1024,
+        }
+    }
+}
+
 impl CommandOutcome {
     pub fn success(&self) -> bool {
         !self.timed_out && self.exit_code == Some(0)
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                meta.is_file() && meta.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                meta.is_file()
+            }
+        }
+        Err(_) => false,
     }
 }
 
@@ -45,31 +96,49 @@ fn resolve_binary(program: &str, allowed: &[String]) -> Result<PathBuf> {
             allowed
         )));
     }
+    resolve_on_path(program).ok_or_else(|| {
+        // Allowlisted but absent: infrastructure problem, not a policy violation.
+        CoreError::SandboxUnavailable(format!(
+            "allowlisted command {program:?} not found on this machine"
+        ))
+    })
+}
+
+fn resolve_on_path(program: &str) -> Option<PathBuf> {
     let path_var = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
     for dir in path_var.split(':').filter(|d| !d.is_empty()) {
         let candidate = Path::new(dir).join(program);
-        if let Ok(meta) = std::fs::metadata(&candidate) {
-            #[cfg(unix)]
-            let executable = {
-                use std::os::unix::fs::PermissionsExt;
-                meta.is_file() && meta.permissions().mode() & 0o111 != 0
-            };
-            #[cfg(not(unix))]
-            let executable = meta.is_file();
-            if executable {
-                return candidate
-                    .canonicalize()
-                    .map_err(CoreError::Io)
-                    .map_err(|e| {
-                        CoreError::SandboxUnavailable(format!("cannot resolve binary: {e}"))
-                    });
-            }
+        if is_executable(&candidate) {
+            return candidate.canonicalize().ok();
         }
     }
-    // Allowlisted but absent: infrastructure problem, not a policy violation.
-    Err(CoreError::SandboxUnavailable(format!(
-        "allowlisted command {program:?} not found on this machine"
-    )))
+    None
+}
+
+/// Resolve a fixed command (worker build/screenshot) without a model-owned
+/// allowlist. The caller chooses the argv; a bare name is resolved on PATH and
+/// an absolute path is accepted when it is executable.
+fn resolve_fixed_binary(program: &str) -> Result<PathBuf> {
+    if program.is_empty() {
+        return Err(CoreError::Sandbox("argv must not be empty".into()));
+    }
+    let candidate = Path::new(program);
+    if program.contains(['/', '\\']) {
+        if is_executable(candidate) {
+            return candidate
+                .canonicalize()
+                .map_err(CoreError::Io)
+                .map_err(|e| CoreError::SandboxUnavailable(format!("cannot resolve binary: {e}")));
+        }
+        return Err(CoreError::SandboxUnavailable(format!(
+            "fixed command {program:?} is not executable"
+        )));
+    }
+    resolve_on_path(program).ok_or_else(|| {
+        CoreError::SandboxUnavailable(format!(
+            "fixed command {program:?} not found on this machine"
+        ))
+    })
 }
 
 /// Run one allowlisted command inside the workspace.
@@ -79,6 +148,10 @@ fn resolve_binary(program: &str, allowed: &[String]) -> Result<PathBuf> {
 /// inside bubblewrap (user/pid/ipc/uts namespaces, read-only system dirs,
 /// writable workspace only); otherwise it runs directly with rlimits +
 /// seccomp as the isolation layer.
+///
+/// `run_as_uid`/`run_as_gid` drop privileges in the child before exec
+/// (worker mode): supplementary groups are cleared, then `setgid`, then
+/// `setuid`, before the rlimits/seccomp filter are installed.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_allowlisted(
     argv: &[String],
@@ -90,6 +163,72 @@ pub async fn run_allowlisted(
     timeout: Duration,
     out_id: &str,
     runtime: &crate::runtime::SandboxRuntime,
+    run_as_uid: Option<u32>,
+    run_as_gid: Option<u32>,
+    limits: CommandLimits,
+) -> Result<CommandOutcome> {
+    run_internal(
+        argv,
+        Some(allowed),
+        jail_root,
+        cwd,
+        tmp_dir,
+        home_dir,
+        timeout,
+        out_id,
+        runtime,
+        run_as_uid,
+        run_as_gid,
+        &[],
+        limits,
+    )
+    .await
+}
+
+/// Run one fixed worker command (offline install/build, screenshots).
+///
+/// Unlike [`run_allowlisted`] there is no model-owned allowlist: the worker
+/// chooses the argv. The same rlimits, seccomp filter, clean environment,
+/// timeout, process-group kill and optional UID/GID drop apply. Extra
+/// environment entries are applied before the fixed `PATH`/`HOME`/`TMPDIR`
+/// values, which always win.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_fixed_command(
+    argv: &[String],
+    jail_root: &Path,
+    cwd: &Path,
+    tmp_dir: &Path,
+    home_dir: &Path,
+    timeout: Duration,
+    out_id: &str,
+    runtime: &crate::runtime::SandboxRuntime,
+    run_as_uid: Option<u32>,
+    run_as_gid: Option<u32>,
+    extra_env: &[(String, String)],
+    limits: CommandLimits,
+) -> Result<CommandOutcome> {
+    run_internal(
+        argv, None, jail_root, cwd, tmp_dir, home_dir, timeout, out_id, runtime, run_as_uid,
+        run_as_gid, extra_env, limits,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_internal(
+    argv: &[String],
+    allowed: Option<&[String]>,
+    jail_root: &Path,
+    cwd: &Path,
+    tmp_dir: &Path,
+    home_dir: &Path,
+    timeout: Duration,
+    out_id: &str,
+    runtime: &crate::runtime::SandboxRuntime,
+    run_as_uid: Option<u32>,
+    run_as_gid: Option<u32>,
+    extra_env: &[(String, String)],
+    limits: CommandLimits,
 ) -> Result<CommandOutcome> {
     let Some(program) = argv.first() else {
         return Err(CoreError::Sandbox("argv must not be empty".into()));
@@ -101,14 +240,17 @@ pub async fn run_allowlisted(
             cwd
         )));
     }
-    let resolved = resolve_binary(program, allowed)?;
+    let resolved = match allowed {
+        Some(allowed) => resolve_binary(program, allowed)?,
+        None => resolve_fixed_binary(program)?,
+    };
 
     std::fs::create_dir_all(tmp_dir)?;
     std::fs::create_dir_all(home_dir)?;
     let stdout_path = tmp_dir.join(format!("{out_id}.out"));
     let stderr_path = tmp_dir.join(format!("{out_id}.err"));
-    let stdout_file = std::fs::File::create(&stdout_path)?;
-    let stderr_file = std::fs::File::create(&stderr_path)?;
+    let stdout_file = create_capture_file(&stdout_path)?;
+    let stderr_file = create_capture_file(&stderr_path)?;
 
     const MINIMAL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     // nvm/homebrew/asdf installs live outside the minimal set; prepend the
@@ -188,9 +330,16 @@ pub async fn run_allowlisted(
     } else {
         cmd.args(&argv[1..]);
     }
-    cmd.current_dir(cwd)
-        .env_clear()
-        .env("PATH", &child_path)
+    cmd.current_dir(cwd).env_clear();
+    for (key, value) in extra_env {
+        // Fixed sandbox values below always win; a caller can never move the
+        // child's HOME/TMPDIR/PATH outside the worker layout.
+        if matches!(key.as_str(), "PATH" | "HOME" | "TMPDIR" | "LANG" | "LC_ALL") {
+            continue;
+        }
+        cmd.env(key, value);
+    }
+    cmd.env("PATH", &child_path)
         .env("HOME", home_dir)
         .env("TMPDIR", tmp_dir)
         .env("LANG", "C.UTF-8")
@@ -212,9 +361,27 @@ pub async fn run_allowlisted(
         let install_seccomp = !runtime.is_bwrap();
         unsafe {
             cmd.pre_exec(move || {
-                set_rlimit(libc::RLIMIT_AS as u64, 2 * 1024 * 1024 * 1024);
+                // Worker mode: drop privileges before anything else, in the
+                // required order. `setgroups` must precede `setgid`/`setuid`
+                // or the saved root identity would keep the child privileged.
+                if (run_as_uid.is_some() || run_as_gid.is_some())
+                    && libc::setgroups(0, std::ptr::null()) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if let Some(gid) = run_as_gid {
+                    if libc::setgid(gid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if let Some(uid) = run_as_uid {
+                    if libc::setuid(uid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                set_rlimit(libc::RLIMIT_AS as u64, limits.address_space_bytes);
                 set_rlimit(libc::RLIMIT_CPU as u64, cpu_secs);
-                set_rlimit(libc::RLIMIT_FSIZE as u64, 64 * 1024 * 1024);
+                set_rlimit(libc::RLIMIT_FSIZE as u64, limits.file_size_bytes);
                 // Deliberately NO `RLIMIT_NPROC`: it counts tasks per *real
                 // UID* (globally, not per process group), so on a machine
                 // whose user already runs hundreds of tasks it makes even
@@ -222,7 +389,7 @@ pub async fn run_allowlisted(
                 // are contained by the process-group SIGTERM/SIGKILL on
                 // timeout plus the address-space/CPU limits; in legacy mode
                 // seccomp additionally denies namespace-creating clone flags.
-                set_rlimit(libc::RLIMIT_NOFILE as u64, 1024);
+                set_rlimit(libc::RLIMIT_NOFILE as u64, limits.open_files);
                 if install_seccomp {
                     // Only in legacy mode: bwrap itself needs unshare/clone-
                     // with-namespace-flags to create its sandbox, so the
@@ -518,14 +685,102 @@ fn install_seccomp_filter() {
 }
 
 fn file_len(path: &Path) -> u64 {
-    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+    std::fs::symlink_metadata(path)
+        .map(|metadata| {
+            if metadata.is_file() {
+                metadata.len()
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
+}
+
+/// Create a root-owned capture file inside the agent-writable tmp directory.
+///
+/// `O_NOFOLLOW` refuses a pre-planted symlink (the agent knows the deterministic
+/// `out_id` names); the pre-check and post-open `fstat` reject any other
+/// non-regular file. A regular file from a previous invocation is truncated.
+fn create_capture_file(path: &Path) -> Result<std::fs::File> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(CoreError::SandboxUnavailable(format!(
+                "capture path {} is not a safe regular file",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|error| {
+                CoreError::SandboxUnavailable(format!(
+                    "cannot create capture file {}: {error}",
+                    path.display()
+                ))
+            })?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|error| {
+            CoreError::SandboxUnavailable(format!(
+                "cannot create capture file {}: {error}",
+                path.display()
+            ))
+        })?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(CoreError::SandboxUnavailable(format!(
+            "capture path {} is not a regular file",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// Open a capture file for reading without following a symlink. The worker
+/// (root) reads files inside the agent-owned tmp directory; a replaced capture
+/// path must never redirect that read to a private artifact.
+fn open_capture_read(path: &Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return None;
+        }
+        std::fs::File::open(path).ok()?
+    };
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    Some(file)
 }
 
 /// Read up to `max_bytes` from the tail of a capture file without loading
 /// the whole file into memory (capture size is attacker-controlled).
 pub fn read_capture_tail(path: &Path, max_bytes: u64) -> String {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Some(mut file) = open_capture_read(path) else {
         return String::new();
     };
     let Ok(meta) = file.metadata() else {
@@ -579,6 +834,9 @@ mod tests {
             timeout,
             id,
             runtime,
+            None,
+            None,
+            CommandLimits::default(),
         )
         .await
     }
@@ -596,6 +854,9 @@ mod tests {
             Duration::from_secs(5),
             "x1",
             &SandboxRuntime::Legacy,
+            None,
+            None,
+            CommandLimits::default(),
         )
         .await;
         assert!(err.is_err());
@@ -619,6 +880,9 @@ mod tests {
             Duration::from_secs(5),
             "x1b",
             &SandboxRuntime::Legacy,
+            None,
+            None,
+            CommandLimits::default(),
         )
         .await
         .unwrap_err();
@@ -661,6 +925,139 @@ mod tests {
             );
             assert!(envs.contains("HOME") || envs.contains("PATH"), "{envs}");
         }
+    }
+
+    #[tokio::test]
+    async fn fixed_command_applies_extra_env_but_never_overrides_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let out = run_fixed_command(
+            &[
+                "node".to_string(),
+                "-e".to_string(),
+                "console.log(process.env.ARENA_BUILD_FLAG); console.log(process.env.HOME)"
+                    .to_string(),
+            ],
+            tmp.path(),
+            tmp.path(),
+            &tmp.path().join("t"),
+            &home,
+            Duration::from_secs(30),
+            "x2b",
+            &SandboxRuntime::Legacy,
+            None,
+            None,
+            &[
+                ("ARENA_BUILD_FLAG".into(), "1".into()),
+                ("HOME".into(), "/etc".into()),
+            ],
+            CommandLimits::worker(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        let text = read_capture_tail(&out.stdout_path, 2_000);
+        assert!(text.contains('1'), "{text}");
+        assert!(text.contains(&home.to_string_lossy().to_string()), "{text}");
+        assert!(!text.contains("/etc"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_file_symlinks_are_refused_without_touching_the_target() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("h");
+        let target = tmp.path().join("target.txt");
+        std::fs::write(&target, "ORIGINAL").unwrap();
+
+        // stdout capture path
+        symlink(&target, tmp.path().join("cap.out")).unwrap();
+        let error = run_fixed_command(
+            &["node".to_string(), "--version".to_string()],
+            tmp.path(),
+            tmp.path(),
+            tmp.path(),
+            &home,
+            Duration::from_secs(5),
+            "cap",
+            &SandboxRuntime::Legacy,
+            None,
+            None,
+            &[],
+            CommandLimits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, CoreError::SandboxUnavailable(_)),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "ORIGINAL");
+
+        // stderr capture path (stdout is created first, then rejected).
+        std::fs::remove_file(tmp.path().join("cap.out")).unwrap();
+        symlink(&target, tmp.path().join("cap2.err")).unwrap();
+        let error = run_fixed_command(
+            &["node".to_string(), "--version".to_string()],
+            tmp.path(),
+            tmp.path(),
+            tmp.path(),
+            &home,
+            Duration::from_secs(5),
+            "cap2",
+            &SandboxRuntime::Legacy,
+            None,
+            None,
+            &[],
+            CommandLimits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, CoreError::SandboxUnavailable(_)),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "ORIGINAL");
+    }
+
+    #[tokio::test]
+    async fn fixed_command_installs_worker_resource_limits() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let out = run_fixed_command(
+            &[
+                "node".to_string(),
+                "-e".to_string(),
+                "console.log(require('fs').readFileSync('/proc/self/limits', 'utf8'))".to_string(),
+            ],
+            tmp.path(),
+            tmp.path(),
+            &tmp.path().join("t"),
+            &tmp.path().join("h"),
+            Duration::from_secs(30),
+            "x2c",
+            &SandboxRuntime::Legacy,
+            None,
+            None,
+            &[],
+            CommandLimits::worker(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        let limits = read_capture_tail(&out.stdout_path, 10_000);
+        let line = |prefix: &str| -> &str {
+            limits
+                .lines()
+                .find(|line| line.starts_with(prefix))
+                .unwrap_or_else(|| panic!("missing {prefix}: {limits}"))
+        };
+        assert!(line("Max address space").contains("4294967296"), "{limits}");
+        assert!(line("Max file size").contains("536870912"), "{limits}");
+        assert!(line("Max open files").contains("4096"), "{limits}");
     }
 
     #[tokio::test]
@@ -864,6 +1261,9 @@ mod tests {
             Duration::from_secs(30),
             "x7",
             &SandboxRuntime::Legacy,
+            None,
+            None,
+            CommandLimits::default(),
         )
         .await
         .unwrap();

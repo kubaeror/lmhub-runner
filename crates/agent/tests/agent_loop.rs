@@ -200,6 +200,9 @@ fn spec(base: &std::path::Path, provider: Arc<dyn Provider>) -> RunSpec {
         system_prompt: "behave".into(),
         task: "make something".into(),
         output_base: base.to_path_buf(),
+        run_dir: None,
+        workspace_dir: None,
+        run_id: None,
         pricing: None,
         enable_prompt_cache: true,
         max_turns: 5,
@@ -217,6 +220,10 @@ fn spec(base: &std::path::Path, provider: Arc<dyn Provider>) -> RunSpec {
             allow_legacy_commands: true,
             walk_max_depth: 12,
             walk_max_entries: 10_000,
+            run_as_uid: None,
+            run_as_gid: None,
+            home_dir: None,
+            tmp_dir: None,
         },
     }
 }
@@ -277,6 +284,20 @@ async fn happy_path_writes_full_output_structure() {
     assert_eq!(stats["performance"]["llmRequests"], 2);
     assert!(stats["performance"].get("turns").is_none());
     assert_eq!(stats["performance"]["maxLlmRequestMs"], 7);
+
+    // The full conversation and effective system prompt are returned for the
+    // arena conversation.json (system entry first is the worker's job).
+    assert_eq!(outcome.conversation.len(), 4);
+    assert_eq!(outcome.conversation[0].role, Role::User);
+    assert_eq!(outcome.conversation[0].content, "make something");
+    assert_eq!(outcome.conversation[1].role, Role::Assistant);
+    assert_eq!(outcome.conversation[1].tool_calls.len(), 1);
+    assert_eq!(outcome.conversation[2].role, Role::Tool);
+    assert_eq!(outcome.conversation[3].role, Role::Assistant);
+    assert_eq!(outcome.conversation[3].content, "all done");
+    assert!(outcome.system_prompt.contains("behave"));
+    assert!(outcome.system_prompt.contains("Available commands"));
+    assert!(outcome.system_prompt.contains("node"));
 
     // events.jsonl: parseable JSONL with a successful tool call event
     let events_raw = std::fs::read_to_string(outcome.run_dir.join("events.jsonl")).unwrap();
@@ -445,4 +466,135 @@ async fn consecutive_runs_never_share_a_run_directory() {
     assert!(!first.workspace_dir.join("marker.txt").exists());
     std::fs::write(first.workspace_dir.join("marker.txt"), "stale").unwrap();
     assert!(!second.workspace_dir.join("marker.txt").exists());
+}
+
+#[tokio::test]
+async fn explicit_run_paths_and_run_id_replace_the_generated_layout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run_dir = tmp.path().join("artifacts/agent");
+    let workspace_dir = tmp.path().join("workspace");
+    let mut run_spec = spec(
+        tmp.path(),
+        Arc::new(MockProvider {
+            fail_on_first_call: false,
+        }),
+    );
+    run_spec.run_dir = Some(run_dir.clone());
+    run_spec.workspace_dir = Some(workspace_dir.clone());
+    run_spec.run_id = Some("internal-run-override".into());
+
+    let outcome = execute(run_spec, None).await.unwrap();
+    assert_eq!(outcome.run_dir, run_dir);
+    assert_eq!(outcome.workspace_dir, workspace_dir);
+    assert!(outcome.workspace_dir.is_dir());
+    assert!(outcome.run_dir.join("statistics.json").is_file());
+    assert!(
+        !tmp.path().join("MockFam").exists(),
+        "output_base must be ignored when run_dir is set"
+    );
+    let stats: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(outcome.run_dir.join("statistics.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stats["runId"], "internal-run-override");
+}
+
+#[tokio::test]
+async fn invalid_path_overrides_are_rejected_before_any_artifact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut relative = spec(
+        tmp.path(),
+        Arc::new(MockProvider {
+            fail_on_first_call: false,
+        }),
+    );
+    relative.run_dir = Some(std::path::PathBuf::from("relative/run"));
+    let err = execute(relative, None).await.unwrap_err();
+    assert!(
+        err.to_string().contains("run_dir must be absolute"),
+        "{err}"
+    );
+
+    let mut workspace_only = spec(
+        tmp.path(),
+        Arc::new(MockProvider {
+            fail_on_first_call: false,
+        }),
+    );
+    workspace_only.workspace_dir = Some(tmp.path().join("ws"));
+    let err = execute(workspace_only, None).await.unwrap_err();
+    assert!(
+        err.to_string().contains("workspace_dir requires run_dir"),
+        "{err}"
+    );
+
+    let mut empty_id = spec(
+        tmp.path(),
+        Arc::new(MockProvider {
+            fail_on_first_call: false,
+        }),
+    );
+    empty_id.run_id = Some(String::new());
+    let err = execute(empty_id, None).await.unwrap_err();
+    assert!(err.to_string().contains("run_id"), "{err}");
+}
+
+/// Provider that never answers: terminal timeout/cancel paths must still
+/// return the conversation gathered so far.
+struct HangingProvider;
+
+#[async_trait::async_trait]
+impl Provider for HangingProvider {
+    fn id(&self) -> &str {
+        "hanging"
+    }
+    fn display_name(&self) -> &str {
+        "Hanging"
+    }
+    fn provider_type(&self) -> &str {
+        "mock-native"
+    }
+    fn api_key_env(&self) -> &str {
+        "MOCK_API_KEY"
+    }
+    fn models_dev_hint(&self) -> Option<&str> {
+        None
+    }
+    fn supports_model_listing(&self) -> bool {
+        false
+    }
+    fn caps(&self) -> ProviderCaps {
+        ProviderCaps {
+            tool_calls: true,
+            reasoning: false,
+            prompt_caching: false,
+        }
+    }
+    async fn list_models_api(&self) -> lmhub_core::Result<Option<Vec<String>>> {
+        Ok(None)
+    }
+    async fn chat(&self, _request: &ChatRequest) -> lmhub_core::Result<ChatResponse> {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        unreachable!("deadline/cancel drops this future")
+    }
+}
+
+#[tokio::test]
+async fn timeout_and_cancel_still_return_the_gathered_conversation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut timed_out = spec(tmp.path(), Arc::new(HangingProvider));
+    timed_out.deadline = Duration::from_millis(30);
+    let outcome = execute(timed_out, None).await.unwrap();
+    assert_eq!(outcome.stats.status, lmhub_core::RunStatus::Timeout);
+    assert_eq!(outcome.conversation.len(), 1, "user message is retained");
+    assert_eq!(outcome.conversation[0].role, Role::User);
+    assert!(outcome.system_prompt.contains("behave"));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cancelled_spec = spec(tmp.path(), Arc::new(HangingProvider));
+    cancelled_spec.cancel.cancel();
+    let outcome = execute(cancelled_spec, None).await.unwrap();
+    assert_eq!(outcome.stats.status, lmhub_core::RunStatus::Cancelled);
+    assert_eq!(outcome.conversation.len(), 1);
+    assert_eq!(outcome.conversation[0].role, Role::User);
 }

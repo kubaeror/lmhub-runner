@@ -31,8 +31,17 @@ pub struct RunSpec {
     pub reasoning: ReasoningLevel,
     pub system_prompt: String,
     pub task: String,
-    /// Root `output/` directory.
+    /// Root `output/` directory. Ignored when [`Self::run_dir`] is set.
     pub output_base: PathBuf,
+    /// Exact run directory (worker mode). Must be absolute; replaces the
+    /// generated `output/{family}/{model}/{reasoning}/{start}-{id8}` layout.
+    pub run_dir: Option<PathBuf>,
+    /// Exact workspace directory (worker mode). Must be absolute and requires
+    /// [`Self::run_dir`]; replaces `<run_dir>/model-output`.
+    pub workspace_dir: Option<PathBuf>,
+    /// Internal run id override (the worker's `internalRunId`). Never the
+    /// public export id.
+    pub run_id: Option<String>,
     pub pricing: Option<PricingContext>,
     pub enable_prompt_cache: bool,
     pub max_turns: u32,
@@ -54,6 +63,13 @@ pub struct RunOutcome {
     pub run_dir: PathBuf,
     pub workspace_dir: PathBuf,
     pub final_text: Option<String>,
+    /// The final conversation, including every assistant tool call and tool
+    /// result. Owned outside the loop so timeout/cancel/panic still return
+    /// whatever was gathered.
+    pub conversation: Vec<ChatMessage>,
+    /// The effective system prompt after augmenting with the sandbox command
+    /// allowlist (what was actually sent to the provider).
+    pub system_prompt: String,
     /// `Some` when a terminal artifact could not be persisted (finalize or
     /// `statistics.json` write failed). The run still returns its outcome; the
     /// caller must surface this instead of reporting silent success.
@@ -71,6 +87,7 @@ pub async fn execute(
     ui_tx: Option<tokio::sync::mpsc::UnboundedSender<RunEvent>>,
 ) -> anyhow::Result<RunOutcome> {
     let started_wall = Instant::now();
+    let started_at = now_ts();
     // Family priority: explicit override > model metadata > id heuristic.
     let family = match spec.family_override.as_deref().map(str::trim) {
         Some(f) if !f.is_empty() => f.to_string(),
@@ -84,18 +101,66 @@ pub async fn execute(
         requested_reasoning.clamp_to(spec.model.capabilities.reasoning_levels.as_deref());
     let reasoning_str = reasoning.to_string();
 
-    // Every run gets its own directory so reruns never clobber artifacts or
-    // reuse a dirty workspace: output/{family}/{model}/{reasoning}/{start}-{id8}/
-    let run_id = lmhub_core::stats::gen_run_id();
-    let started_dir = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S").to_string();
-    let run_dir = spec
-        .output_base
-        .join(lmhub_core::family::sanitize_component(&family))
-        .join(lmhub_core::family::sanitize_component(&spec.model.id))
-        .join(lmhub_core::family::sanitize_component(&reasoning_str))
-        .join(format!("{started_dir}-{}", &run_id[..8]));
-    let workspace_dir = run_dir.join("model-output");
+    // Every normal run gets its own directory so reruns never clobber
+    // artifacts or reuse a dirty workspace:
+    // output/{family}/{model}/{reasoning}/{start}-{id8}/
+    //
+    // Worker mode supplies exact absolute paths; the worker (not this crate)
+    // validates that they stay inside its `/work` root.
+    if let Some(dir) = &spec.run_dir {
+        if !dir.is_absolute() {
+            anyhow::bail!("run_dir must be absolute: {}", dir.display());
+        }
+    }
+    if let Some(dir) = &spec.workspace_dir {
+        if !dir.is_absolute() {
+            anyhow::bail!("workspace_dir must be absolute: {}", dir.display());
+        }
+        if spec.run_dir.is_none() {
+            anyhow::bail!("workspace_dir requires run_dir to be set");
+        }
+    }
+    let run_id = match &spec.run_id {
+        Some(id) => {
+            if id.is_empty()
+                || id
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+            {
+                anyhow::bail!("run_id must be non-empty and path-safe");
+            }
+            id.clone()
+        }
+        None => lmhub_core::stats::gen_run_id(),
+    };
+    let (run_dir, workspace_dir) = match &spec.run_dir {
+        Some(dir) => {
+            let workspace = spec
+                .workspace_dir
+                .clone()
+                .unwrap_or_else(|| dir.join("model-output"));
+            (dir.clone(), workspace)
+        }
+        None => {
+            let started_dir = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S").to_string();
+            let suffix: String = run_id.chars().take(8).collect();
+            let dir = spec
+                .output_base
+                .join(lmhub_core::family::sanitize_component(&family))
+                .join(lmhub_core::family::sanitize_component(&spec.model.id))
+                .join(lmhub_core::family::sanitize_component(&reasoning_str))
+                .join(format!(
+                    "{started_dir}-{}",
+                    lmhub_core::family::sanitize_component(&suffix)
+                ));
+            (dir.clone(), dir.join("model-output"))
+        }
+    };
+    let system_prompt =
+        lmhub_core::augment_system_prompt(&spec.system_prompt, &spec.sandbox.allowed_commands);
+    let mut messages: Vec<ChatMessage> = vec![ChatMessage::user(spec.task.clone())];
 
+    std::fs::create_dir_all(&run_dir)?;
     std::fs::create_dir_all(&workspace_dir)?;
     let sink = EventSink::create(&run_dir, ui_tx)?;
 
@@ -112,7 +177,7 @@ pub async fn execute(
         family: family.clone(),
         model: spec.model.id.clone(),
         reasoning: reasoning_str.clone(),
-        started_at: now_ts(),
+        started_at: started_at.clone(),
     };
 
     let provider_caps = spec.provider.caps();
@@ -132,8 +197,16 @@ pub async fn execute(
     let tool_rt = ToolRuntime::create(&workspace_dir, spec.sandbox.clone())?;
 
     // ---- agent loop with cancel/deadline/panic guards ---------------------
-    let loop_result =
-        AssertUnwindSafe(run_loop(&spec, &sink, &mut metrics, &tool_rt, reasoning)).catch_unwind();
+    let loop_result = AssertUnwindSafe(run_loop(
+        &spec,
+        &sink,
+        &mut metrics,
+        &tool_rt,
+        reasoning,
+        &system_prompt,
+        &mut messages,
+    ))
+    .catch_unwind();
 
     let exit: Result<Result<LoopExit, CoreError>, String> = tokio::select! {
         biased;
@@ -211,7 +284,12 @@ pub async fn execute(
     }
 
     let finished_at = now_ts();
-    let wall = started_wall.elapsed();
+    // The public contract requires `startedAt + durationMs == finishedAt`.
+    // Derive the recorded wall time from the timestamps (both RFC3339 millis)
+    // instead of the independent Instant, which can round one millisecond
+    // differently and break the invariant.
+    let wall =
+        timestamp_interval_ms(&started_at, &finished_at).unwrap_or_else(|| started_wall.elapsed());
 
     // ---- pricing (before the counter snapshot: pricing warnings count) ----
     let pricing_outcome = cost::compute(spec.pricing.as_ref(), &metrics.usage);
@@ -253,6 +331,8 @@ pub async fn execute(
         run_dir,
         workspace_dir,
         final_text,
+        conversation: messages,
+        system_prompt,
         persistence_error,
     })
 }
@@ -324,8 +404,9 @@ async fn run_loop(
     metrics: &mut RunMetrics,
     tool_rt: &ToolRuntime,
     reasoning: ReasoningLevel,
+    system_prompt: &str,
+    messages: &mut Vec<ChatMessage>,
 ) -> Result<LoopExit, CoreError> {
-    let mut messages: Vec<ChatMessage> = vec![ChatMessage::user(spec.task.clone())];
     let mut tools = tool_specs();
     // Models that declare no tool support get a single plain-text turn
     // instead of a doomed request (mirrors the adapter-level degradation).
@@ -348,12 +429,6 @@ async fn run_loop(
             tool_result_max_bytes: spec.tool_result_max_bytes,
         });
 
-    // The static prompt cannot know the configured command allowlist; append
-    // the effective list (and path rules) so the model never guesses what
-    // the sandbox accepts.
-    let system_prompt =
-        lmhub_core::augment_system_prompt(&spec.system_prompt, &spec.sandbox.allowed_commands);
-
     for turn in 1..=spec.max_turns.max(1) {
         if spec.cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
@@ -362,9 +437,9 @@ async fn run_loop(
 
         if let Some(budget) = &budget {
             let warnings = budget.enforce(
-                &system_prompt,
+                system_prompt,
                 &tools,
-                &mut messages,
+                messages,
                 spec.max_output_tokens as u64,
             )?;
             for warning in warnings {
@@ -372,7 +447,7 @@ async fn run_loop(
             }
         }
 
-        let request = ChatRequest::new(spec.model.id.clone(), system_prompt.clone())
+        let request = ChatRequest::new(spec.model.id.clone(), system_prompt.to_string())
             .with_tools(tools.clone())
             .with_messages(messages.clone())
             .with_reasoning(reasoning)
@@ -540,6 +615,17 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+/// Millisecond interval between two RFC3339 timestamps. `None` when either
+/// value is malformed (callers fall back to the measured `Instant`).
+fn timestamp_interval_ms(started: &str, finished: &str) -> Option<Duration> {
+    let started: jiff::Timestamp = started.parse().ok()?;
+    let finished: jiff::Timestamp = finished.parse().ok()?;
+    let delta = finished
+        .as_millisecond()
+        .saturating_sub(started.as_millisecond());
+    Some(Duration::from_millis(delta.max(0) as u64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,6 +696,23 @@ mod tests {
         );
         let log = std::fs::read_to_string(dir.path().join("errors.log")).unwrap();
         assert!(log.contains("persistence"), "{log}");
+    }
+
+    #[test]
+    fn statistics_wall_interval_matches_the_public_arithmetic() {
+        assert_eq!(
+            timestamp_interval_ms("2026-12-01T12:00:00.000Z", "2026-12-01T12:00:01.234Z"),
+            Some(Duration::from_millis(1_234))
+        );
+        assert_eq!(
+            timestamp_interval_ms("2026-12-01T12:00:01.000Z", "2026-12-01T12:00:00.500Z"),
+            Some(Duration::ZERO),
+            "a backwards clock must never produce a negative duration"
+        );
+        assert_eq!(
+            timestamp_interval_ms("not-a-timestamp", "2026-12-01T12:00:00.000Z"),
+            None
+        );
     }
 
     #[test]

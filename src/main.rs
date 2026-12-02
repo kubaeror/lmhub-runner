@@ -2,8 +2,13 @@
 //!
 //! Launch with `cargo run` (no CLI flags): the interactive TUI handles
 //! provider/model/reasoning/prompt selection, live runs and history.
+//!
+//! `lmhub-runner arena <command>` is the arena operator surface. The no-args
+//! path deliberately bypasses clap entirely so the TUI behavior (and its
+//! terminal setup) stays byte-for-byte unchanged.
 
 use anyhow::Context;
+use clap::{Parser, Subcommand};
 use lmhub_core::{AppConfig, DEFAULT_SYSTEM_PROMPT, DEFAULT_TASK_PROMPT};
 use lmhub_modelsdev::ModelsDevClient;
 use lmhub_tui::{PromptFile, TuiContext};
@@ -12,7 +17,39 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[derive(Debug, Parser)]
+#[command(
+    name = "lmhub-runner",
+    version,
+    about = "Independent AI runner: coding agents with sandboxed workspaces",
+    disable_help_subcommand = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<CliCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+enum CliCommand {
+    /// Arena backend/worker commands
+    #[command(subcommand)]
+    Arena(lmhub_arena::cli::ArenaCommand),
+}
+
 fn main() -> anyhow::Result<()> {
+    // No arguments means the interactive TUI. Skipping clap here is
+    // intentional: the TUI owns the terminal and must behave exactly as it
+    // did before the arena subcommands existed.
+    if std::env::args_os().nth(1).is_some() {
+        let cli = Cli::parse();
+        if let Some(CliCommand::Arena(command)) = cli.command {
+            return lmhub_arena::cli::run(command).map_err(|err| anyhow::anyhow!("{err}"));
+        }
+    }
+    run_tui()
+}
+
+fn run_tui() -> anyhow::Result<()> {
     let config_dir = std::env::var_os("LMHUB_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {

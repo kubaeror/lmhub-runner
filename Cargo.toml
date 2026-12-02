@@ -6,6 +6,7 @@ members = [
     "crates/providers",
     "crates/sandbox",
     "crates/agent",
+    "crates/arena",
     "crates/tui",
     "xtask",
 ]
@@ -20,6 +21,7 @@ lmhub-modelsdev = { path = "crates/modelsdev" }
 lmhub-providers = { path = "crates/providers" }
 lmhub-sandbox = { path = "crates/sandbox" }
 lmhub-agent = { path = "crates/agent" }
+lmhub-arena = { path = "crates/arena" }
 lmhub-tui = { path = "crates/tui" }
 
 tokio = { version = "1", features = [
@@ -54,6 +56,54 @@ hex = "0.4"
 dirs = "7"
 ratatui = "0.30"
 crossterm = "0.29"
+clap = { version = "4", features = ["derive"] }
+tar = "0.4"
+flate2 = "1"
+# S3-compatible object storage for the arena (SeaweedFS public bucket and
+# MinIO private/preview buckets). The SDK is only used by `crates/arena`.
+# Default features are off on purpose: the `rustls` feature selects the legacy
+# hyper 0.14 connector, which would duplicate hyper/h2/rustls majors and fail
+# `cargo deny`; `default-https-client` is the modern hyper 1 + aws-lc path.
+aws-sdk-s3 = { version = "1", default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "http-1x",
+    "rt-tokio",
+] }
+# Postgres access is runtime-only (`sqlx::query` / `query_as`), never the
+# compile-time query macros, so a workspace build never needs a live database.
+# `macros` is enabled solely for `sqlx::migrate!`, which embeds the checked-in
+# migration at compile time.
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "uuid",
+    "time",
+    "json",
+    "rust_decimal",
+    "migrate",
+    "macros",
+] }
+# Docker control for the worker container lifecycle.
+bollard = "0.22"
+# RFC3339 UTC millisecond timestamps and run-id timestamps. `sqlx` maps the
+# Postgres `timestamptz` values to the same type.
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+# Exact decimal money in Postgres `numeric`; never round through `f64` in SQL.
+rust_decimal = "1"
+base64 = "0.23"
+bytes = "1"
+# 32 random bytes for run tokens. Matches sqlx-postgres's rand dependency.
+getrandom = "0.4"
+# Internal LLM proxy: axum router served by hyper's HTTP/1 server over a Unix
+# domain socket. `tower` supplies the service adapter; `http-body-util` is the
+# body plumbing shared by hyper 1 and axum 0.8.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
 
 [package]
 name = "lmhub-runner"
@@ -72,8 +122,10 @@ lmhub-modelsdev = { workspace = true }
 lmhub-providers = { workspace = true }
 lmhub-sandbox = { workspace = true }
 lmhub-agent = { workspace = true }
+lmhub-arena = { workspace = true }
 lmhub-tui = { workspace = true }
 
+clap = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 serde = { workspace = true }

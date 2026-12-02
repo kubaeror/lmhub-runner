@@ -121,18 +121,6 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
-      "api": "https://api.ai21.com/studio/v1",
-      "env": [
-        "AI21_API_KEY"
-      ],
-      "id": "ai21",
-      "key_envs": [
-        "AI21_API_KEY"
-      ],
-      "name": "AI21 Labs",
-      "npm": "@ai-sdk/openai-compatible"
-    },
-    {
       "api": "https://api.aiand.com/v1",
       "env": [
         "AIAND_API_KEY"
@@ -289,7 +277,7 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
-      "api": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+      "api": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
       "env": [
         "ALIBABA_TOKEN_PLAN_API_KEY"
       ],
@@ -301,7 +289,7 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
-      "api": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      "api": "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
       "env": [
         "ALIBABA_TOKEN_PLAN_API_KEY"
       ],
@@ -351,6 +339,18 @@
         "AMD_API_KEY"
       ],
       "name": "AMD",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://api.tokenlab.amd.com/v1",
+      "env": [
+        "AMD_TOKENLAB_API_KEY"
+      ],
+      "id": "amd-tokenlab",
+      "key_envs": [
+        "AMD_TOKENLAB_API_KEY"
+      ],
+      "name": "AMD Token Lab",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -665,18 +665,6 @@
         "CHUTES_API_KEY"
       ],
       "name": "Chutes",
-      "npm": "@ai-sdk/openai-compatible"
-    },
-    {
-      "api": "https://api.clarifai.com/v2/ext/openai/v1",
-      "env": [
-        "CLARIFAI_PAT"
-      ],
-      "id": "clarifai",
-      "key_envs": [
-        "CLARIFAI_PAT"
-      ],
-      "name": "Clarifai",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -1166,7 +1154,7 @@
     {
       "api": "https://api.githubcopilot.com",
       "env": [
-        "GITHUB_TOKEN"
+        "COPILOT_GITHUB_TOKEN"
       ],
       "id": "github-copilot",
       "key_envs": [
@@ -1472,7 +1460,7 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
-      "api": "https://inference.net/v1",
+      "api": "https://api.inference.net/v1",
       "env": [
         "INFERENCE_API_KEY"
       ],
@@ -1593,18 +1581,6 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
-      "api": "https://jadai.freesrv.com/v1",
-      "env": [
-        "JAD_API_KEY"
-      ],
-      "id": "jad-ai",
-      "key_envs": [
-        "JAD_API_KEY"
-      ],
-      "name": "Jad AI",
-      "npm": "@ai-sdk/openai-compatible"
-    },
-    {
       "api": "https://api.jalapeno-cloud.ai/v1",
       "env": [
         "JALAPENO_API_KEY"
@@ -1686,6 +1662,18 @@
         "KILO_API_KEY"
       ],
       "name": "Kilo Gateway",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
+      "api": "https://llm.kimchi.dev/openai/v1",
+      "env": [
+        "KIMCHI_API_KEY"
+      ],
+      "id": "kimchi",
+      "key_envs": [
+        "KIMCHI_API_KEY"
+      ],
+      "name": "Kimchi Inference",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -1842,18 +1830,6 @@
         "LLMGATEWAY_API_KEY"
       ],
       "name": "LLM Gateway",
-      "npm": "@ai-sdk/openai-compatible"
-    },
-    {
-      "api": "https://api.llmtech.eu/v1",
-      "env": [
-        "LLMTECH_API_KEY"
-      ],
-      "id": "llmtech",
-      "key_envs": [
-        "LLMTECH_API_KEY"
-      ],
-      "name": "LLM Tech",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -2718,7 +2694,7 @@
       "key_envs": [
         "PRIVATEMODE_API_KEY"
       ],
-      "name": "Privatemode AI",
+      "name": "Privatemode",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -3407,6 +3383,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://tokenharbor.ai/v1",
+      "env": [
+        "TOKENHARBOR_API_KEY"
+      ],
+      "id": "tokenharbor",
+      "key_envs": [
+        "TOKENHARBOR_API_KEY"
+      ],
+      "name": "Token Harbor",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.tokenify.dev/v1",
       "env": [
         "TOKENIFY_API_KEY"
@@ -3950,6 +3938,6 @@
       "npm": "@ai-sdk/openai-compatible"
     }
   ],
-  "snapshot_version": "63b59ecdc66cb980",
+  "snapshot_version": "ee1f518d4d3c319d",
   "source": "models.dev"
 }

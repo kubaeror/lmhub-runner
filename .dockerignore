@@ -1,0 +1,22 @@
+# Keep the arena backend image build context to the source and assets it needs.
+target/
+**/target/
+.git/
+.gitignore
+.opencode/
+.superpowers/
+.cache/
+.config/
+.arena-exports/
+node_modules/
+**/node_modules/
+**/.next/
+**/out/
+**/.turbo/
+**/.pnpm-store/
+**/.env
+**/.env.*
+Dockerfile
+docker-compose*.yml
+*.log
+tmp/

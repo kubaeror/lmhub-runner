@@ -1,0 +1,60 @@
+[package]
+name = "lmhub-arena"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Arena backend/worker foundation for lmhub-runner"
+
+[dependencies]
+lmhub-core = { workspace = true }
+lmhub-agent = { workspace = true }
+lmhub-modelsdev = { workspace = true }
+lmhub-providers = { workspace = true }
+lmhub-sandbox = { workspace = true }
+
+# Internal LLM proxy (Unix-socket HTTP/1) and the worker-side RemoteProvider.
+axum = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+tower = { workspace = true }
+reqwest = { workspace = true }
+
+tokio = { workspace = true, features = ["net"] }
+tokio-util = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+clap = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
+aws-sdk-s3 = { workspace = true }
+# Validates the worker-supplied pipeline finish timestamp at the mapping
+# boundary so a malformed result is never published.
+jiff = { workspace = true }
+sqlx = { workspace = true }
+bollard = { workspace = true }
+time = { workspace = true }
+rust_decimal = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+getrandom = { workspace = true }
+futures = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# `geteuid` decides whether the worker may drop agent commands to the
+# spec-provided UID/GID.
+libc = "0.2"
+
+[dev-dependencies]
+# Contract fixtures are validated against the checked-in JSON Schema mirror.
+# HTTP/file resolution is disabled: the mirror has no external references.
+jsonschema = { version = "0.64", default-features = false }
+tempfile = "3"
