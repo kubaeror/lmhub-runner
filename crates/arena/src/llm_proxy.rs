@@ -46,7 +46,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 use tower::ServiceExt as _;
@@ -364,6 +364,20 @@ pub async fn serve_uds(socket_path: impl AsRef<Path>, state: ProxyState) -> Resu
     serve_uds_with_group(socket_path, state, Some(SOCKET_GROUP)).await
 }
 
+/// Serve the proxy and signal after the socket is bound and secured.
+///
+/// The dispatcher must not launch a worker before the UDS exists, otherwise a
+/// fast worker can race the proxy and fail its first provider call. Dropping the
+/// sender without sending (bind/permission error) tells `serve` to fail startup.
+#[cfg(unix)]
+pub async fn serve_uds_with_ready(
+    socket_path: impl AsRef<Path>,
+    state: ProxyState,
+    ready: oneshot::Sender<()>,
+) -> Result<(), ProxyError> {
+    serve_uds_with_group_and_ready(socket_path, state, Some(SOCKET_GROUP), Some(ready)).await
+}
+
 /// Serve the proxy with an explicit socket group.
 ///
 /// `Some(group)` is fail-closed: the group must exist, the chown must succeed
@@ -374,6 +388,16 @@ pub async fn serve_uds_with_group(
     socket_path: impl AsRef<Path>,
     state: ProxyState,
     group: Option<&str>,
+) -> Result<(), ProxyError> {
+    serve_uds_with_group_and_ready(socket_path, state, group, None).await
+}
+
+#[cfg(unix)]
+async fn serve_uds_with_group_and_ready(
+    socket_path: impl AsRef<Path>,
+    state: ProxyState,
+    group: Option<&str>,
+    ready: Option<oneshot::Sender<()>>,
 ) -> Result<(), ProxyError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
@@ -429,6 +453,9 @@ pub async fn serve_uds_with_group(
     if let Err(error) = setup {
         let _ = std::fs::remove_file(path);
         return Err(error);
+    }
+    if let Some(ready) = ready {
+        let _ = ready.send(());
     }
 
     let router = state.router();
@@ -1230,6 +1257,31 @@ mod tests {
             .with_reasoning(ReasoningLevel::High)
             .with_max_tokens(128);
         Body::from(serde_json::to_vec(&request).unwrap())
+    }
+
+    #[tokio::test]
+    async fn readiness_fires_after_the_socket_is_bound_and_secured() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llm.sock");
+        let (proxy_state, _provider) = state("token", None, None);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let server_path = path.clone();
+        let task = tokio::spawn(async move {
+            serve_uds_with_group_and_ready(&server_path, proxy_state, None, Some(ready_tx)).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), ready_rx)
+            .await
+            .expect("readiness is signalled")
+            .expect("socket bound");
+        let metadata = std::fs::metadata(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+            assert!(metadata.file_type().is_socket());
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
+        }
+        task.abort();
+        let _ = task.await;
     }
 
     #[tokio::test(flavor = "current_thread")]

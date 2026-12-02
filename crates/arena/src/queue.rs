@@ -1,8 +1,8 @@
 //! Thin Docker/Postgres orchestration for one claimed run.
 //!
 //! This module intentionally has no dispatcher loop and no HTTP server. The
-//! later `arena serve` layer claims runs and calls these functions; keeping the
-//! side effects isolated makes crash recovery and integration tests explicit.
+//! `dispatcher` module claims runs and calls these functions; keeping the side
+//! effects isolated makes crash recovery and integration tests explicit.
 //!
 //! The lifecycle is:
 //!
@@ -193,27 +193,30 @@ pub async fn launch_claimed(
     }
 }
 
-/// Download the finished worker's export tree, then remove its container and
-/// volume.
+/// Downloaded export plus the worker's exit code.
 ///
-/// The removal happens only after the archive downloaded successfully. On a
-/// download failure the run is marked failed with `export_download` and the
-/// container/volume are deliberately left in place so recovery can retry
-/// without losing the only artifact copy.
+/// The dispatcher must see the terminal artifacts even when a worker exits
+/// non-zero after writing them (for example a build infrastructure error or a
+/// SIGTERM during shutdown). It maps the result itself; [`finish_claimed`]
+/// keeps the older strict "non-zero is infrastructure" contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedExport {
+    pub path: PathBuf,
+    pub exit_code: Option<i64>,
+}
+
+/// Download a finished worker's export tree and remove its container/volume.
 ///
-/// Returns the local export directory. A non-zero worker exit code is an
-/// infrastructure failure (per the worker contract) and marks the run failed;
-/// the downloaded artifacts stay on disk for diagnosis.
-///
-/// If the container itself has disappeared, this marks the run failed and does
-/// not attempt volume recovery; a surviving labeled volume is left to
-/// [`recover`]/[`reconcile`].
-pub async fn finish_claimed(
+/// The run is *not* failed on a non-zero exit code: the caller decides whether
+/// the downloaded result is a benchmark result or an infrastructure failure.
+/// On a download failure the container/volume are deliberately left in place so
+/// a later recovery attempt cannot lose the only artifact copy.
+pub async fn finish_claimed_export(
     repo: &ArenaRepository,
     docker: &DockerRuntime,
     run: &Run,
     export_root: &Path,
-) -> Result<PathBuf, QueueError> {
+) -> Result<FinishedExport, QueueError> {
     let run_id = Uuid::parse_str(&run.id).map_err(|_| QueueError::InvalidRunId(run.id.clone()))?;
     let handle = handle_from_run(run)?;
     let dest = export_root.join(format!("{}-export", run.id));
@@ -259,21 +262,6 @@ pub async fn finish_claimed(
         }
     };
 
-    if let Some(code) = info.exit_code {
-        if code != 0 {
-            let message = format!("worker exited with status {code}");
-            mark_failed_best_effort(repo, run_id, "worker_exit", &message).await;
-            if let Err(error) = docker.remove(&handle).await {
-                tracing::warn!(
-                    run_id = %run.id,
-                    error = %error,
-                    "container/volume cleanup failed after worker exit; reconciliation will remove them"
-                );
-            }
-            return Err(QueueError::WorkerExit(code));
-        }
-    }
-
     if let Err(error) = docker.remove(&handle).await {
         tracing::warn!(
             run_id = %run.id,
@@ -281,7 +269,44 @@ pub async fn finish_claimed(
             "container/volume cleanup failed after export download; reconciliation will remove them"
         );
     }
-    Ok(path)
+    Ok(FinishedExport {
+        path,
+        exit_code: info.exit_code,
+    })
+}
+
+/// Download the finished worker's export tree, then remove its container and
+/// volume.
+///
+/// The removal happens only after the archive downloaded successfully. On a
+/// download failure the run is marked failed with `export_download` and the
+/// container/volume are deliberately left in place so recovery can retry
+/// without losing the only artifact copy.
+///
+/// Returns the local export directory. A non-zero worker exit code is an
+/// infrastructure failure (per the worker contract) and marks the run failed;
+/// the downloaded artifacts stay on disk for diagnosis.
+///
+/// If the container itself has disappeared, this marks the run failed and does
+/// not attempt volume recovery; a surviving labeled volume is left to
+/// [`recover`]/[`reconcile`].
+pub async fn finish_claimed(
+    repo: &ArenaRepository,
+    docker: &DockerRuntime,
+    run: &Run,
+    export_root: &Path,
+) -> Result<PathBuf, QueueError> {
+    let finished = finish_claimed_export(repo, docker, run, export_root).await?;
+    if let Some(code) = finished.exit_code {
+        if code != 0 {
+            let message = format!("worker exited with status {code}");
+            let run_id =
+                Uuid::parse_str(&run.id).map_err(|_| QueueError::InvalidRunId(run.id.clone()))?;
+            mark_failed_best_effort(repo, run_id, "worker_exit", &message).await;
+            return Err(QueueError::WorkerExit(code));
+        }
+    }
+    Ok(finished.path)
 }
 
 /// Adopt running containers and recover artifacts from stopped containers or

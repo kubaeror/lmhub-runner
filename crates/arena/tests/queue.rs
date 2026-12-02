@@ -45,11 +45,40 @@ async fn lock_db() -> tokio::sync::MutexGuard<'static, ()> {
         .await
 }
 
-async fn lock_docker() -> tokio::sync::MutexGuard<'static, ()> {
-    DOCKER_LOCK
+async fn lock_docker() -> (tokio::sync::MutexGuard<'static, ()>, Option<std::fs::File>) {
+    let guard = DOCKER_LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
-        .await
+        .await;
+    (guard, cross_process_docker_lock())
+}
+
+/// Serialize Docker suites across test binaries. The in-process mutex only
+/// covers this binary; the queue and dispatcher integration tests can run
+/// concurrently under nextest.
+fn cross_process_docker_lock() -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open("/tmp/lmhub-arena-docker-suite.lock")
+            .ok()?;
+        // Blocking is fine in tests: the lock is held only for one Docker case.
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if result == 0 {
+            Some(file)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 fn require_integration() -> bool {
@@ -1273,6 +1302,100 @@ async fn export_id_collision_waits_and_retries() {
 }
 
 #[tokio::test]
+async fn retryable_failed_runs_filter_kind_attempt_and_cancelled_arenas() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let outcome = repo
+        .create_arena(new_arena(&[("openai", "gpt-5.5", "high")], 1), None)
+        .await
+        .unwrap();
+    let run = repo.claim_run().await.unwrap().unwrap();
+    repo.mark_running(
+        uuid_of(&run),
+        RunContainerRef {
+            container_id: "container",
+            volume_name: "volume",
+        },
+    )
+    .await
+    .unwrap();
+    repo.mark_failed(uuid_of(&run), "spec_build", "bad spec")
+        .await
+        .unwrap();
+
+    let kinds = vec!["spec_build".to_string()];
+    let eligible = repo.retryable_failed_runs(4, &kinds).await.unwrap();
+    assert_eq!(eligible.len(), 1);
+    assert_eq!(eligible[0].id, run.id);
+
+    sqlx::query("UPDATE runs SET error_kind = 'agent_error' WHERE id = $1")
+        .bind(uuid_of(&run))
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    assert!(repo
+        .retryable_failed_runs(4, &kinds)
+        .await
+        .unwrap()
+        .is_empty());
+
+    sqlx::query("UPDATE runs SET error_kind = 'spec_build', attempt = 4 WHERE id = $1")
+        .bind(uuid_of(&run))
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    assert!(repo
+        .retryable_failed_runs(4, &kinds)
+        .await
+        .unwrap()
+        .is_empty());
+
+    sqlx::query("UPDATE runs SET attempt = 3 WHERE id = $1")
+        .bind(uuid_of(&run))
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.retryable_failed_runs(4, &kinds).await.unwrap().len(),
+        1
+    );
+
+    sqlx::query("UPDATE arenas SET status = 'cancelled' WHERE id = $1")
+        .bind(arena_uuid(outcome.arena()))
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    assert!(repo
+        .retryable_failed_runs(4, &kinds)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn release_claim_returns_a_starting_run_to_the_queue() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let outcome = repo
+        .create_arena(new_arena(&[("openai", "gpt-5.5", "high")], 1), None)
+        .await
+        .unwrap();
+    let claimed = repo.claim_run().await.unwrap().unwrap();
+    assert_eq!(claimed.status, RunStatus::Starting);
+    let released = repo.release_claim(uuid_of(&claimed)).await.unwrap();
+    assert_eq!(released.status, RunStatus::Queued);
+    assert!(released.container_id.is_none());
+    assert!(released.volume_name.is_none());
+    let reclaimed = repo.claim_run().await.unwrap().unwrap();
+    assert_eq!(reclaimed.id, claimed.id);
+    assert_eq!(outcome.runs()[0].id, claimed.id);
+}
+
+#[tokio::test]
 async fn recover_lists_starting_and_running_runs() {
     let Some((repo, _guard)) = locked_repo().await else {
         eprintln!("skipping: TEST_DATABASE_URL is not set");
@@ -2169,6 +2292,65 @@ async fn cancel_while_running_collects_terminal_artifacts() {
     .unwrap();
     assert_eq!(second.run.status, RunStatus::Cancelled);
     assert!(second.exported.is_none());
+    cleanup_shared_volumes(&docker, &socket_volume, &store_volume).await;
+}
+
+#[tokio::test]
+async fn cancel_retry_after_a_stop_failure_stops_the_container() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let Some((docker, socket_volume, store_volume)) = test_docker().await else {
+        return;
+    };
+    let _docker_guard = lock_docker().await;
+    let outcome = repo
+        .create_arena(new_arena(&[("openai", "gpt-5.5", "high")], 1), None)
+        .await
+        .unwrap();
+    let claimed = repo.claim_run().await.unwrap().unwrap();
+    let handle = queue::launch_claimed(&repo, &docker, &claimed, br#"{"schemaVersion":1}"#)
+        .await
+        .unwrap();
+
+    let faulty = docker.clone().with_stop_fault("injected stop failure");
+    let export_root = tempfile::tempdir().unwrap();
+    let error = queue::cancel_run(
+        &repo,
+        &faulty,
+        uuid_of(&claimed),
+        Duration::from_secs(5),
+        export_root.path(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("injected stop failure"));
+    let cancelled = repo.get_run(uuid_of(&claimed)).await.unwrap();
+    assert_eq!(cancelled.status, RunStatus::Cancelled);
+    assert!(
+        matches!(docker.inspect(&handle).await, Ok(info) if info.running),
+        "the first cancel must leave the only container alive"
+    );
+
+    // The API-level retry calls the same helper again; the DB row is already
+    // cancelled but the side effects must still run.
+    let report = queue::cancel_run(
+        &repo,
+        &docker,
+        uuid_of(&claimed),
+        Duration::from_secs(5),
+        export_root.path(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.run.status, RunStatus::Cancelled);
+    assert!(report.exported.is_some());
+    assert!(matches!(
+        docker.inspect(&handle).await,
+        Err(lmhub_arena::docker::DockerError::ContainerNotFound(_))
+    ));
+    assert_eq!(outcome.runs()[0].id, claimed.id);
     cleanup_shared_volumes(&docker, &socket_volume, &store_volume).await;
 }
 

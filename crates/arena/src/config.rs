@@ -36,6 +36,9 @@ pub const DEFAULT_SOURCE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_PREVIEW_MAX_BYTES: u64 = 200 * 1024 * 1024;
 /// Per-run `/work` soft cap from the plan: 5 GiB, kill on exceed.
 pub const DEFAULT_WORK_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// Agent command identity defaults (non-root).
+pub const DEFAULT_AGENT_UID: u32 = 1001;
+pub const DEFAULT_AGENT_GID: u32 = 1001;
 pub const DEFAULT_RETENTION_PRIVATE_DAYS: u32 = 30;
 pub const DEFAULT_RETENTION_PREVIEW_DAYS: u32 = 14;
 
@@ -130,6 +133,9 @@ pub struct ArenaConfig {
     pub preview_max_bytes: u64,
     /// Per-run `/work` soft cap; the worker cancels a run that exceeds it.
     pub work_max_bytes: u64,
+    /// Unix UID/GID used for agent commands and workspace files. Never root.
+    pub agent_uid: u32,
+    pub agent_gid: u32,
     pub retention_private_days: u32,
     pub retention_preview_days: u32,
     pub webhook_secret: Option<SecretString>,
@@ -146,6 +152,8 @@ pub enum ConfigError {
     EmptyBucket { which: &'static str },
     #[error("{0} must be greater than zero")]
     ZeroLimit(&'static str),
+    #[error("{0} must not be 0 (agent commands must never run as root)")]
+    ZeroIdentity(&'static str),
 }
 
 impl Default for ArenaConfig {
@@ -184,6 +192,21 @@ impl ArenaConfig {
         let get_u32 = |name: &str, default: u32| {
             let value = get_u64(name, u64::from(default));
             u32::try_from(value).unwrap_or(default)
+        };
+        // Identity values must preserve a literal `0` so `validate()` can
+        // reject it; silently replacing it with 1001 would hide a misconfigured
+        // root-capable worker.
+        let get_identity = |name: &str, default: u32| match get(name) {
+            None => default,
+            Some(raw) => match raw.parse::<u32>() {
+                Ok(value) => value,
+                Err(_) => {
+                    tracing::warn!(
+                        "{name} is not a 32-bit unsigned integer; using default {default}"
+                    );
+                    default
+                }
+            },
         };
         let get_bool = |name: &str, default: bool| match get(name) {
             None => default,
@@ -259,6 +282,8 @@ impl ArenaConfig {
             source_max_bytes: get_u64("SOURCE_MAX_BYTES", DEFAULT_SOURCE_MAX_BYTES),
             preview_max_bytes: get_u64("PREVIEW_MAX_BYTES", DEFAULT_PREVIEW_MAX_BYTES),
             work_max_bytes: get_u64("WORK_MAX_BYTES", DEFAULT_WORK_MAX_BYTES),
+            agent_uid: get_identity("ARENA_AGENT_UID", DEFAULT_AGENT_UID),
+            agent_gid: get_identity("ARENA_AGENT_GID", DEFAULT_AGENT_GID),
             retention_private_days: get_u32(
                 "RETENTION_PRIVATE_DAYS",
                 DEFAULT_RETENTION_PRIVATE_DAYS,
@@ -320,6 +345,12 @@ impl ArenaConfig {
         if self.work_max_bytes == 0 {
             return Err(ConfigError::ZeroLimit("WORK_MAX_BYTES"));
         }
+        if self.agent_uid == 0 {
+            return Err(ConfigError::ZeroIdentity("ARENA_AGENT_UID"));
+        }
+        if self.agent_gid == 0 {
+            return Err(ConfigError::ZeroIdentity("ARENA_AGENT_GID"));
+        }
         Ok(())
     }
 }
@@ -357,6 +388,8 @@ mod tests {
         assert_eq!(config.source_max_bytes, DEFAULT_SOURCE_MAX_BYTES);
         assert_eq!(config.preview_max_bytes, DEFAULT_PREVIEW_MAX_BYTES);
         assert_eq!(config.work_max_bytes, DEFAULT_WORK_MAX_BYTES);
+        assert_eq!(config.agent_uid, DEFAULT_AGENT_UID);
+        assert_eq!(config.agent_gid, DEFAULT_AGENT_GID);
         assert_eq!(config.export_root, PathBuf::from(DEFAULT_EXPORT_ROOT));
         assert_eq!(
             config.retention_private_days,
@@ -413,6 +446,8 @@ mod tests {
             ("SOURCE_MAX_BYTES", "1024"),
             ("PREVIEW_MAX_BYTES", "2048"),
             ("WORK_MAX_BYTES", "4096"),
+            ("ARENA_AGENT_UID", "1002"),
+            ("ARENA_AGENT_GID", "1003"),
             ("RETENTION_PRIVATE_DAYS", "3"),
             ("RETENTION_PREVIEW_DAYS", "4"),
             ("ARENA_WEBHOOK_SECRET", "webhook-secret"),
@@ -458,6 +493,8 @@ mod tests {
         assert_eq!(config.source_max_bytes, 1024);
         assert_eq!(config.preview_max_bytes, 2048);
         assert_eq!(config.work_max_bytes, 4096);
+        assert_eq!(config.agent_uid, 1002);
+        assert_eq!(config.agent_gid, 1003);
         assert_eq!(config.retention_private_days, 3);
         assert_eq!(config.retention_preview_days, 4);
         assert_eq!(
@@ -541,7 +578,36 @@ mod tests {
             Err(ConfigError::InvalidPublicPrefix(_))
         ));
 
+        let config = ArenaConfig {
+            agent_uid: 0,
+            ..ArenaConfig::default()
+        };
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::ZeroIdentity("ARENA_AGENT_UID"))
+        ));
+        let config = ArenaConfig {
+            agent_gid: 0,
+            ..ArenaConfig::default()
+        };
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::ZeroIdentity("ARENA_AGENT_GID"))
+        ));
+
         let config = ArenaConfig::default();
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn zero_agent_identity_is_parsed_then_rejected() {
+        let config =
+            ArenaConfig::from_map(&map(&[("ARENA_AGENT_UID", "0"), ("ARENA_AGENT_GID", "0")]));
+        assert_eq!(config.agent_uid, 0);
+        assert_eq!(config.agent_gid, 0);
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::ZeroIdentity("ARENA_AGENT_UID"))
+        ));
     }
 }

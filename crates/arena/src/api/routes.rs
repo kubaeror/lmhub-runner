@@ -681,27 +681,39 @@ async fn cancel_arena_inner(
 ) -> Result<Response, ApiError> {
     let arena_id = parse_uuid(id, "arena id")?;
     // Capture which runs need side effects before the DB transition hides
-    // their active state. Terminal runs are deliberately excluded.
+    // their active state. Terminal runs are deliberately excluded, except for
+    // an already-cancelled arena: a previous cancel may have recorded the DB
+    // cancellation and then failed to stop the container. Retrying must re-run
+    // those idempotent side effects instead of returning an already-cancelled
+    // transition error.
     let before = state
         .repo
         .runs_for_arena(arena_id)
         .await
         .map_err(map_db_error)?;
+    let arena_before = state.repo.get_arena(arena_id).await.map_err(map_db_error)?;
+    let retrying_cancelled_arena = arena_before.status == ArenaStatus::Cancelled;
     let active_run_ids: Vec<String> = before
         .iter()
         .filter(|run| {
             matches!(
                 run.status,
                 RunStatus::Queued | RunStatus::Starting | RunStatus::Running
-            )
+            ) || (retrying_cancelled_arena
+                && run.status == RunStatus::Cancelled
+                && (run.container_id.is_some() || run.volume_name.is_some()))
         })
         .map(|run| run.id.clone())
         .collect();
-    let arena = state
-        .repo
-        .cancel_arena(arena_id)
-        .await
-        .map_err(map_db_error)?;
+    let arena = if retrying_cancelled_arena {
+        arena_before
+    } else {
+        state
+            .repo
+            .cancel_arena(arena_id)
+            .await
+            .map_err(map_db_error)?
+    };
     let cancellation = state.canceller.cancel_runs(arena_id, &active_run_ids).await;
     let runs = state
         .repo
