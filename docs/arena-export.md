@@ -16,6 +16,15 @@ files, source maps, `.env*`, `node_modules`, server bundles and a plain
 `README.md`/`source.txt` are rejected, and the preview is marked unavailable
 rather than silently published.
 
+## Private preview diagnostics
+
+A failed preview never changes the public `success`/`buildStatus`; the public
+result only contains `previewAvailable=false`. To keep operators able to tell a
+Chromium crash from a non-static build, the worker writes
+`private/preview-error.txt` (redacted and capped at 64 KiB) whenever
+`PreviewArtifacts.error` is set. It lives beside the other private logs, is
+secret-scanned, and is never copied into `public/`.
+
 ## Unknown pricing
 
 `costUsd` is `null` when pricing is unknown. It is never fabricated as `0`.
