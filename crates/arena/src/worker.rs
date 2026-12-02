@@ -461,43 +461,52 @@ impl WorkDiskMonitor {
 
 /// Sum the logical sizes of regular files below `root`.
 ///
-/// Symlinks are never followed (they are not agent-owned disk usage) and the
-/// walk is depth-bounded. Sparse files report their logical length, which is
-/// the conservative value for a disk cap.
+/// Symlinks are never followed (they are not agent-owned disk usage). The walk
+/// is iterative with no depth escape: a deep tree still contributes to the cap,
+/// so an agent cannot hide disk usage below an arbitrary directory level.
+///
+/// Accounting exclusion: the shared pnpm store (`/work/.pnpm-store`) and the
+/// agent's HOME/TMPDIR scratch (`/work/.home`) are seeded/shared infra, not
+/// per-run task output. They are excluded at the work root only; a workspace
+/// file named `.pnpm-store` still counts. Sparse files report their logical
+/// length, which is the conservative value for a disk cap.
 fn work_tree_bytes(root: &Path) -> std::io::Result<u64> {
-    fn walk(root: &Path) -> std::io::Result<u64> {
-        const MAX_DEPTH: usize = 64;
-        let mut total = 0u64;
-        let mut stack = vec![(root.to_path_buf(), 0usize)];
-        while let Some((path, depth)) = stack.pop() {
-            if depth > MAX_DEPTH {
+    const EXCLUDED_TOP_LEVEL: &[&str] = &[PNPM_STORE_DIR, ".home"];
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
                 continue;
             }
-            let entries = match std::fs::read_dir(&path) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            for entry in entries {
-                let entry = entry?;
-                let file_type = entry.file_type()?;
-                if file_type.is_symlink() {
+            let name = entry.file_name();
+            let at_root = path == root;
+            if file_type.is_dir() {
+                if at_root
+                    && name
+                        .to_str()
+                        .is_some_and(|name| EXCLUDED_TOP_LEVEL.contains(&name))
+                {
                     continue;
                 }
-                if file_type.is_dir() {
-                    stack.push((entry.path(), depth + 1));
-                } else if file_type.is_file() {
-                    if let Ok(metadata) = std::fs::symlink_metadata(entry.path()) {
-                        if metadata.is_file() {
-                            total = total.saturating_add(metadata.len());
-                        }
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                if let Ok(metadata) = std::fs::symlink_metadata(entry.path()) {
+                    if metadata.is_file() {
+                        total = total.saturating_add(metadata.len());
                     }
                 }
             }
         }
-        Ok(total)
     }
-    walk(root)
+    Ok(total)
 }
 
 /// Append a terminal error line without following a planted symlink.
@@ -1648,6 +1657,46 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("/etc/passwd", dir.path().join("link")).unwrap();
         assert_eq!(work_tree_bytes(dir.path()).unwrap(), 5 + 4096);
+    }
+
+    #[test]
+    fn work_tree_bytes_has_no_depth_escape_and_skips_shared_infra() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().join("workspace");
+        for index in 0..100 {
+            deep = deep.join(format!("d{index}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("payload.bin"), vec![0u8; 32]).unwrap();
+        assert_eq!(work_tree_bytes(dir.path()).unwrap(), 32);
+
+        std::fs::create_dir_all(dir.path().join(PNPM_STORE_DIR)).unwrap();
+        std::fs::write(
+            dir.path().join(PNPM_STORE_DIR).join("package.tgz"),
+            vec![0u8; 4096],
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join(".home")).unwrap();
+        std::fs::write(
+            dir.path().join(".home").join("capture.bin"),
+            vec![0u8; 2048],
+        )
+        .unwrap();
+        assert_eq!(
+            work_tree_bytes(dir.path()).unwrap(),
+            32,
+            "shared pnpm store and HOME scratch are not per-run accounting"
+        );
+
+        // A workspace directory that happens to be named like the shared store
+        // still counts (the exclusion is only at the work root).
+        std::fs::create_dir_all(dir.path().join("workspace").join(".pnpm-store")).unwrap();
+        std::fs::write(
+            dir.path().join("workspace/.pnpm-store/local.tgz"),
+            vec![0u8; 64],
+        )
+        .unwrap();
+        assert_eq!(work_tree_bytes(dir.path()).unwrap(), 96);
     }
 
     #[tokio::test]

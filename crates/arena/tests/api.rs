@@ -131,6 +131,24 @@ impl ArenaCanceller for RecordingCanceller {
     }
 }
 
+#[derive(Default)]
+struct FailOnceCanceller {
+    calls: Mutex<Vec<(Uuid, Vec<String>)>>,
+}
+
+#[async_trait::async_trait]
+impl ArenaCanceller for FailOnceCanceller {
+    async fn cancel_runs(&self, arena_id: Uuid, run_ids: &[String]) -> Result<(), String> {
+        let mut calls = self.calls.lock().unwrap();
+        calls.push((arena_id, run_ids.to_vec()));
+        if calls.len() == 1 {
+            Err("docker stop failed once".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 fn tasks_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../arena/tasks")
 }
@@ -1116,6 +1134,76 @@ async fn cancel_reports_a_failed_side_effect_without_rolling_back_the_database()
         .await
         .unwrap();
     assert_eq!(run.status, RunStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn repeated_cancel_retries_container_side_effects_after_a_failure() {
+    let canceller = Arc::new(FailOnceCanceller::default());
+    let env = TestEnv::with_canceller(canceller.clone());
+    let arena_id = Uuid::new_v4().to_string();
+    let running = Uuid::new_v4().to_string();
+    let mut run = sample_run(&running, &arena_id, RunStatus::Running);
+    run.container_id = Some("container-id".into());
+    run.volume_name = Some("volume-name".into());
+    env.repo
+        .seed(sample_arena(&arena_id, ArenaStatus::Running), vec![run]);
+
+    let (status, _, _) = call(
+        &env,
+        request(
+            Method::POST,
+            &format!("/api/arenas/{arena_id}/cancel"),
+            Some(TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        env.repo
+            .get_run(Uuid::parse_str(&running).unwrap())
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Cancelled
+    );
+
+    // The arena is already cancelled, but the container may still be alive.
+    // A repeated cancel must retry the side effect instead of returning 409.
+    let (status, _, bytes) = call(
+        &env,
+        request(
+            Method::POST,
+            &format!("/api/arenas/{arena_id}/cancel"),
+            Some(TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let calls = canceller.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].1, vec![running]);
+
+    // A third cancel is still idempotent: the run keeps its container
+    // reference, so the canceller is asked again and Docker treats a missing
+    // container as already stopped.
+    let (status, _, _) = call(
+        &env,
+        request(
+            Method::POST,
+            &format!("/api/arenas/{arena_id}/cancel"),
+            Some(TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]

@@ -4,9 +4,9 @@
 //! and source downloads. Authentication is enforced in middleware rather than
 //! per handler so a new route cannot accidentally ship unauthenticated.
 //!
-//! This slice starts the API and the LLM proxy only. The queue dispatcher is a
-//! follow-up: runs created here are `queued` and stay queued until that slice
-//! claims them. Nothing in this module fabricates a finished run.
+//! The API runs alongside the dispatcher: `POST /api/arenas` creates `queued`
+//! rows, and the dispatcher (sharing this state's [`EventHub`]) claims and
+//! terminalizes them. Nothing in this module fabricates a finished run.
 
 pub mod catalog;
 pub mod client;
@@ -140,6 +140,14 @@ impl ApiState {
 
     pub fn with_arena_canceller(mut self, canceller: Arc<dyn ArenaCanceller>) -> Self {
         self.canceller = canceller;
+        self
+    }
+
+    /// Share the process-wide event hub with the dispatcher. The API and the
+    /// dispatcher must publish to the same broadcast channel or SSE clients
+    /// would miss every live run update.
+    pub fn with_events(mut self, events: EventHub) -> Self {
+        self.events = events;
         self
     }
 

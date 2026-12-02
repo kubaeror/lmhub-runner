@@ -2173,6 +2173,65 @@ async fn cancel_while_running_collects_terminal_artifacts() {
 }
 
 #[tokio::test]
+async fn cancel_retry_after_a_stop_failure_stops_the_container() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let Some((docker, socket_volume, store_volume)) = test_docker().await else {
+        return;
+    };
+    let _docker_guard = lock_docker().await;
+    let outcome = repo
+        .create_arena(new_arena(&[("openai", "gpt-5.5", "high")], 1), None)
+        .await
+        .unwrap();
+    let claimed = repo.claim_run().await.unwrap().unwrap();
+    let handle = queue::launch_claimed(&repo, &docker, &claimed, br#"{"schemaVersion":1}"#)
+        .await
+        .unwrap();
+
+    let faulty = docker.clone().with_stop_fault("injected stop failure");
+    let export_root = tempfile::tempdir().unwrap();
+    let error = queue::cancel_run(
+        &repo,
+        &faulty,
+        uuid_of(&claimed),
+        Duration::from_secs(5),
+        export_root.path(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("injected stop failure"));
+    let cancelled = repo.get_run(uuid_of(&claimed)).await.unwrap();
+    assert_eq!(cancelled.status, RunStatus::Cancelled);
+    assert!(
+        matches!(docker.inspect(&handle).await, Ok(info) if info.running),
+        "the first cancel must leave the only container alive"
+    );
+
+    // The API-level retry calls the same helper again; the DB row is already
+    // cancelled but the side effects must still run.
+    let report = queue::cancel_run(
+        &repo,
+        &docker,
+        uuid_of(&claimed),
+        Duration::from_secs(5),
+        export_root.path(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.run.status, RunStatus::Cancelled);
+    assert!(report.exported.is_some());
+    assert!(matches!(
+        docker.inspect(&handle).await,
+        Err(lmhub_arena::docker::DockerError::ContainerNotFound(_))
+    ));
+    assert_eq!(outcome.runs()[0].id, claimed.id);
+    cleanup_shared_volumes(&docker, &socket_volume, &store_volume).await;
+}
+
+#[tokio::test]
 async fn cancel_recovers_a_surviving_labeled_volume() {
     let Some((repo, _guard)) = locked_repo().await else {
         eprintln!("skipping: TEST_DATABASE_URL is not set");
