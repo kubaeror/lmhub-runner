@@ -33,7 +33,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use time::OffsetDateTime;
 
-const STUB_IMAGE: &str = "node:26-bookworm-slim";
+const STUB_IMAGE: &str = "alpine:3.20";
 
 static DB_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static DOCKER_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -1358,6 +1358,15 @@ async fn test_docker_with_command(command: Vec<String>) -> Option<(DockerRuntime
             panic!("ARENA_REQUIRE_INTEGRATION=1 but the Docker daemon is not reachable: {error}");
         }
         eprintln!("skipping docker tests: daemon not reachable: {error}");
+        return None;
+    }
+    // CI runners have a daemon but not every stub image; pull it once so the
+    // lifecycle/security assertions run instead of failing on a missing tag.
+    if let Err(error) = runtime.ensure_image(STUB_IMAGE).await {
+        if require_integration() {
+            panic!("ARENA_REQUIRE_INTEGRATION=1 but {STUB_IMAGE} cannot be ensured: {error}");
+        }
+        eprintln!("skipping docker tests: cannot ensure {STUB_IMAGE}: {error}");
         return None;
     }
     let suffix = Uuid::new_v4().simple().to_string();

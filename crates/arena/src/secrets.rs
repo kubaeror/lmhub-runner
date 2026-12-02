@@ -303,8 +303,14 @@ mod tests {
     #[test]
     fn detects_every_required_key_pattern() {
         for (value, expected) in [
-            (concat!("sk-live-", "abc"), Some(SecretKind::ApiKey("live API"))),
-            (concat!("sk-ant-", "api03-abc"), Some(SecretKind::ApiKey("Anthropic"))),
+            (
+                concat!("sk-live-", "abc"),
+                Some(SecretKind::ApiKey("live API")),
+            ),
+            (
+                concat!("sk-ant-", "api03-abc"),
+                Some(SecretKind::ApiKey("Anthropic")),
+            ),
             (
                 concat!("sk-proj-", "abcdefghijklmnopqrstuvwxyz"),
                 Some(SecretKind::ApiKey("OpenAI project")),
@@ -335,7 +341,10 @@ mod tests {
                 Some(SecretKind::ApiKey("GitHub fine-grained")),
             ),
             (
-                concat!("xoxb-", "123456789012-123456789012-abcdefghijklmnopqrstuvwx"),
+                concat!(
+                    "xoxb-",
+                    "123456789012-123456789012-abcdefghijklmnopqrstuvwx"
+                ),
                 Some(SecretKind::ApiKey("Slack bot")),
             ),
             (
@@ -355,7 +364,10 @@ mod tests {
             ("sk-learn is a course, not a key", None),
             ("sk-image is a prompt prefix", None),
             (concat!("AKIA", "IOSFODNN7EXAMPLElower"), None),
-            (concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789extra"), None),
+            (
+                concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789extra"),
+                None,
+            ),
         ] {
             assert_eq!(scan_text(value), expected, "value {value:?}");
         }
@@ -386,7 +398,10 @@ mod tests {
         let err = scan_source_tar(&tar_path).unwrap_err();
         let message = err.to_string();
         assert!(message.contains("src/leak.txt"), "{message}");
-        assert!(!message.contains(concat!("sk-live-", "very-secret")), "{message}");
+        assert!(
+            !message.contains(concat!("sk-live-", "very-secret")),
+            "{message}"
+        );
     }
 
     #[test]
@@ -424,10 +439,14 @@ mod tests {
 
     #[test]
     fn credential_shaped_paths_with_delimiters_are_redacted() {
-        assert!(!safe_path_label(concat!("AKIA", "IOSFODNN7EXAMPLE-file.txt")));
-        assert!(!safe_path_label(
-            concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789_notes.txt")
-        ));
+        assert!(!safe_path_label(concat!(
+            "AKIA",
+            "IOSFODNN7EXAMPLE-file.txt"
+        )));
+        assert!(!safe_path_label(concat!(
+            "ghp_",
+            "abcdefghijklmnopqrstuvwxyz0123456789_notes.txt"
+        )));
         assert_eq!(
             safe_label(concat!("AKIA", "IOSFODNN7EXAMPLE-file.txt")),
             "<redacted path>"
