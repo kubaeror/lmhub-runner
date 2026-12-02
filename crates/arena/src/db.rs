@@ -359,10 +359,10 @@ impl ArenaRepository {
         Ok(())
     }
 
-    /// Number of runs waiting for a dispatcher.
+    /// Number of runs waiting for the dispatcher.
     ///
-    /// The queue dispatcher is a later slice; the API only reports the depth so
-    /// operators can see a growing queue when no dispatcher is running.
+    /// Operators can see a growing queue when the dispatcher is stopped or
+    /// unhealthy.
     pub async fn queue_depth(&self) -> Result<u64, DbError> {
         let depth: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE status = 'queued'")
             .fetch_one(&self.pool)

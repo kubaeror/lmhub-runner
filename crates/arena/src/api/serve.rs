@@ -1,21 +1,26 @@
-//! `arena serve`: HTTP API + internal Unix-socket LLM proxy.
+//! `arena serve`: HTTP API + internal Unix-socket LLM proxy + queue dispatcher.
 //!
-//! **Scope note:** this starts the API and the proxy only. The queue dispatcher
-//! is the next slice; runs created through the API stay `queued` until that
-//! dispatcher claims them. `serve` never fabricates progress or a finished run.
+//! Startup order is: recover interrupted runs, bind the API, start the proxy,
+//! then spawn the dispatcher workers. Queued runs are claimed and executed by
+//! the dispatcher; the API never fabricates progress or a finished run.
 //!
 //! Startup is fail-closed on purpose: a missing `ARENA_TOKEN`, database URL,
-//! object-store credentials, task catalog or provider catalog is a startup
-//! error rather than a half-working API. The public listener always requires
-//! the bearer token; there is no unauthenticated mode.
+//! object-store credentials, task catalog, provider catalog or Docker daemon is
+//! a startup error rather than a half-working service. The public listener
+//! always requires the bearer token; there is no unauthenticated mode.
 
 use super::catalog::{CatalogProvider, ModelsDevCatalog};
+use super::events::EventHub;
 use super::{router, ApiState, ArenaCanceller};
 use crate::config::{ArenaConfig, ConfigError};
 use crate::db::ArenaRepository;
+use crate::dispatcher::{
+    ArenaPublisher, Dispatcher, DispatcherRepository, DockerRecovery, DockerRunExecutor,
+    ExportPublisher, RecoveryDriver, RunExecutor, SHUTDOWN_JOIN_TIMEOUT,
+};
 use crate::docker::DockerRuntime;
 use crate::llm_proxy::{serve_uds, ProxyState, RepositoryAuthorizer};
-use crate::publish::PgIndexLock;
+use crate::publish::{PgIndexLock, RepositoryExportState};
 use crate::queue;
 use crate::s3::ArenaStores;
 use lmhub_core::Provider;
@@ -25,6 +30,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// models.dev cache TTL when the process starts. A stale cache is accepted by
@@ -145,7 +151,6 @@ pub async fn run(config: ArenaConfig) -> Result<(), ServeError> {
         );
     }
 
-    let stores = ArenaStores::from_config(&config);
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .map_err(|source| ServeError::Bind {
@@ -164,8 +169,8 @@ pub async fn run(config: ArenaConfig) -> Result<(), ServeError> {
     );
 
     // Cancelling an arena must stop its running containers and drop any
-    // in-flight proxy calls. The queue dispatcher is a later slice, but the
-    // cancel path is usable today and must not leave a worker running.
+    // in-flight proxy calls. The dispatcher owns the normal lifecycle; this is
+    // the synchronous API side effect.
     let docker = DockerRuntime::connect()
         .await
         .map_err(|error| ServeError::Runtime(format!("cannot connect to Docker: {error}")))?;
@@ -177,20 +182,26 @@ pub async fn run(config: ArenaConfig) -> Result<(), ServeError> {
     })?;
     let canceller = Arc::new(QueueArenaCanceller {
         repo: repo.clone(),
-        docker,
+        docker: docker.clone(),
         export_root: config.export_root.clone(),
         proxy: proxy_state.clone(),
     });
 
+    let catalog: Arc<dyn CatalogProvider> = Arc::new(catalog);
+    let stores = ArenaStores::from_config(&config);
+    let events = EventHub::default();
+    let config = Arc::new(config);
+    let index_lock = Arc::new(PgIndexLock::from_repository(&repo));
     let state = ApiState::new(
         Arc::new(repo.clone()),
-        stores,
-        Arc::new(config.clone()),
+        stores.clone(),
+        Arc::clone(&config),
         prepared.token,
-        Arc::new(catalog),
+        Arc::clone(&catalog),
         tasks_dir.clone(),
-        Arc::new(PgIndexLock::from_repository(&repo)),
+        index_lock.clone(),
     )
+    .with_events(events.clone())
     .with_arena_canceller(canceller);
 
     if let Some(parent) = config.llm_socket.parent() {
@@ -209,14 +220,39 @@ pub async fn run(config: ArenaConfig) -> Result<(), ServeError> {
         tasks_dir = %tasks_dir.display(),
         providers = registry.all().len(),
         max_concurrent_runs = config.max_concurrent_runs,
-        "arena api + llm proxy starting; queue dispatcher is not part of this slice"
-    );
-    tracing::warn!(
-        "queue dispatcher is not running: queued runs stay queued until the dispatch slice lands"
+        "arena api + llm proxy + dispatcher starting"
     );
 
     let socket_path = config.llm_socket.clone();
     let mut proxy_task = tokio::spawn(async move { serve_uds(&socket_path, proxy_state).await });
+
+    let repo_arc = Arc::new(repo.clone());
+    let dispatcher_repo: Arc<dyn DispatcherRepository> = repo_arc.clone();
+    let executor: Arc<dyn RunExecutor> = Arc::new(DockerRunExecutor::new(repo_arc, docker.clone()));
+    let publisher: Arc<dyn ExportPublisher> = Arc::new(ArenaPublisher::new(
+        stores.clone(),
+        index_lock,
+        Arc::new(RepositoryExportState::new(repo.clone())),
+    ));
+    let recovery: Arc<dyn RecoveryDriver> = Arc::new(DockerRecovery::new(repo.clone(), docker));
+    let dispatcher = Arc::new(Dispatcher::new(
+        dispatcher_repo,
+        executor,
+        publisher,
+        recovery,
+        catalog,
+        Arc::clone(&config),
+        tasks_dir.clone(),
+        events,
+        config.export_root.clone(),
+    ));
+    let dispatcher_shutdown = CancellationToken::new();
+    let mut dispatcher_task = tokio::spawn({
+        let dispatcher = Arc::clone(&dispatcher);
+        let token = dispatcher_shutdown.clone();
+        async move { dispatcher.run(token).await }
+    });
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let api = axum::serve(listener, router(state))
         .with_graceful_shutdown(async move {
@@ -229,6 +265,7 @@ pub async fn run(config: ArenaConfig) -> Result<(), ServeError> {
 
     tokio::select! {
         result = &mut api => {
+            stop_dispatcher(&mut dispatcher_task, &dispatcher_shutdown).await;
             if proxy_task.is_finished() {
                 return finish_finished_proxy(proxy_task).await;
             }
@@ -239,14 +276,26 @@ pub async fn run(config: ArenaConfig) -> Result<(), ServeError> {
             Ok(())
         }
         result = &mut proxy_task => {
+            stop_dispatcher(&mut dispatcher_task, &dispatcher_shutdown).await;
             match result {
                 Ok(Ok(())) => Err(ServeError::Proxy("llm proxy exited unexpectedly".into())),
                 Ok(Err(error)) => Err(ServeError::Proxy(error.to_string())),
                 Err(error) => Err(ServeError::Proxy(format!("llm proxy task failed: {error}"))),
             }
         }
+        result = &mut dispatcher_task => {
+            // The dispatcher only returns after shutdown; losing it while the
+            // API is live means queued runs would never execute.
+            match result {
+                Ok(()) => Err(ServeError::Runtime("queue dispatcher stopped unexpectedly".into())),
+                Err(error) => Err(ServeError::Runtime(format!(
+                    "queue dispatcher task failed: {error}"
+                ))),
+            }
+        }
         _ = &mut shutdown => {
-            tracing::info!("shutdown signal received; draining the arena api");
+            tracing::info!("shutdown signal received; stopping the dispatcher and draining the arena api");
+            stop_dispatcher(&mut dispatcher_task, &dispatcher_shutdown).await;
             let _ = shutdown_tx.send(());
             // SSE connections can be long-lived; bound the drain so a client
             // that never disconnects cannot keep the process alive forever.
@@ -262,6 +311,24 @@ pub async fn run(config: ArenaConfig) -> Result<(), ServeError> {
     }
 }
 
+/// Cancel the dispatcher, give active workers their bounded drain window, then
+/// abort as a last resort so a wedged Docker call cannot hang the process.
+async fn stop_dispatcher(task: &mut tokio::task::JoinHandle<()>, shutdown: &CancellationToken) {
+    shutdown.cancel();
+    match tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, &mut *task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::error!(%error, "dispatcher task failed during shutdown"),
+        Err(_) => {
+            tracing::warn!(
+                timeout_secs = SHUTDOWN_JOIN_TIMEOUT.as_secs(),
+                "dispatcher did not stop in time; aborting it (recovery will adopt containers)"
+            );
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Prepared {
     token: crate::config::SecretString,
@@ -269,7 +336,8 @@ struct Prepared {
 }
 
 /// Production cancel side effects: stop the worker container, recover any
-/// terminal artifacts, and cancel in-flight proxy calls.
+/// terminal artifacts, and cancel in-flight proxy calls. Repeated calls are
+/// idempotent; a retry after a stop failure runs the side effects again.
 struct QueueArenaCanceller {
     repo: ArenaRepository,
     docker: DockerRuntime,

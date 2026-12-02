@@ -1,9 +1,9 @@
 //! `lmhub-runner arena <command>` CLI surface.
 //!
-//! `worker` is the container entrypoint. `serve` starts the API and internal
-//! LLM proxy (the queue dispatcher is a later slice). The remaining commands
-//! are thin HTTP clients: they read `ARENA_URL` + `ARENA_TOKEN` and never open
-//! a database connection, a Docker socket or an S3 client.
+//! `worker` is the container entrypoint. `serve` starts the API, internal LLM
+//! proxy and queue dispatcher. The remaining commands are thin HTTP clients:
+//! they read `ARENA_URL` + `ARENA_TOKEN` and never open a database connection,
+//! a Docker socket or an S3 client.
 //!
 //! `export` is deliberately honest about what the HTTP API can do: worker
 //! artifacts are published by the backend at the end of a run and are not
@@ -37,7 +37,7 @@ pub struct ArenaCli {
 /// `arena --help` is part of the operator interface.
 #[derive(Debug, Clone, Subcommand)]
 pub enum ArenaCommand {
-    /// Run the HTTP API and internal LLM proxy (queue dispatch is a later slice)
+    /// Run the HTTP API, internal LLM proxy and queue dispatcher
     Serve,
     /// Execute exactly one run from a worker spec file
     Worker {
