@@ -19,7 +19,7 @@ use crate::dispatcher::{
     ExportPublisher, RecoveryDriver, RunExecutor, SHUTDOWN_JOIN_TIMEOUT,
 };
 use crate::docker::DockerRuntime;
-use crate::llm_proxy::{serve_uds, ProxyState, RepositoryAuthorizer};
+use crate::llm_proxy::{serve_uds_with_ready, ProxyState, RepositoryAuthorizer};
 use crate::publish::{PgIndexLock, RepositoryExportState};
 use crate::queue;
 use crate::s3::ArenaStores;
@@ -36,6 +36,10 @@ use uuid::Uuid;
 /// models.dev cache TTL when the process starts. A stale cache is accepted by
 /// the loader; a total miss (no cache, no network) fails startup.
 const CATALOG_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Upper bound for binding/securing the worker proxy socket before the
+/// dispatcher is allowed to launch containers.
+const PROXY_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -224,7 +228,31 @@ pub async fn run(config: ArenaConfig) -> Result<(), ServeError> {
     );
 
     let socket_path = config.llm_socket.clone();
-    let mut proxy_task = tokio::spawn(async move { serve_uds(&socket_path, proxy_state).await });
+    let (proxy_ready_tx, proxy_ready_rx) = tokio::sync::oneshot::channel();
+    let mut proxy_task = tokio::spawn(async move {
+        serve_uds_with_ready(&socket_path, proxy_state, proxy_ready_tx).await
+    });
+    // Do not claim/launch until the worker's only network path exists. A bind
+    // failure or a hung bind is a startup error, never a half-working service.
+    match tokio::time::timeout(PROXY_READY_TIMEOUT, proxy_ready_rx).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            return match proxy_task.await {
+                Ok(Err(error)) => Err(ServeError::Proxy(error.to_string())),
+                _ => Err(ServeError::Proxy(
+                    "llm proxy stopped before signalling readiness".into(),
+                )),
+            };
+        }
+        Err(_) => {
+            proxy_task.abort();
+            let _ = proxy_task.await;
+            return Err(ServeError::Proxy(format!(
+                "llm proxy did not bind within {}s",
+                PROXY_READY_TIMEOUT.as_secs()
+            )));
+        }
+    }
 
     let repo_arc = Arc::new(repo.clone());
     let dispatcher_repo: Arc<dyn DispatcherRepository> = repo_arc.clone();

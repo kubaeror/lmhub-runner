@@ -9,12 +9,13 @@ use lmhub_arena::api::catalog::{ProviderInfo, StaticCatalog};
 use lmhub_arena::config::ArenaConfig;
 use lmhub_arena::db::{ArenaRepository, NewArena, NewRun};
 use lmhub_arena::dispatcher::{
-    build_run_spec, serialize_run_spec, ArenaPublisher, Dispatcher, DockerRecovery,
-    DockerRunExecutor,
+    build_run_spec, serialize_run_spec, ArenaPublisher, Dispatcher, DockerRunExecutor,
+    RecoveryDriver,
 };
 use lmhub_arena::docker::DockerRuntime;
 use lmhub_arena::export::{ExportReport, LoadedExport};
 use lmhub_arena::publish::{NoopIndexLock, RepositoryExportState};
+use lmhub_arena::queue::{QueueError, RecoveryReport};
 use lmhub_arena::s3::ArenaStores;
 use lmhub_arena::tasks::{load_task, LoadedTask};
 use lmhub_arena::types::{
@@ -302,7 +303,24 @@ fn spec_builder_checks_the_task_hash_and_model() {
     assert!(build_run_spec(&arena, &unknown, dir.path(), &catalog, &config, "token").is_err());
 }
 
-async fn test_repo() -> Option<ArenaRepository> {
+struct TestDb {
+    repo: ArenaRepository,
+    base_url: String,
+    schema: String,
+}
+
+impl TestDb {
+    async fn cleanup(self) {
+        if let Ok(pool) = sqlx::PgPool::connect(&self.base_url).await {
+            // Schema names come from a fixed prefix plus a UUID, never input.
+            let sql = sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema));
+            let _ = sqlx::query(sql).execute(&pool).await;
+        }
+    }
+}
+
+/// Isolate the dispatcher e2e from the queue suite's shared schema.
+async fn test_repo() -> Option<TestDb> {
     let url = match std::env::var("TEST_DATABASE_URL") {
         Ok(url) => url,
         Err(_) if require_integration() => {
@@ -313,13 +331,35 @@ async fn test_repo() -> Option<ArenaRepository> {
             return None;
         }
     };
-    let repo = ArenaRepository::connect(&url).await.expect("test database");
-    repo.migrate().await.expect("migrations apply");
-    sqlx::query("TRUNCATE TABLE idempotency_keys, run_tokens, runs, arenas, schedules CASCADE")
-        .execute(repo.pool())
+    let schema = format!("arena_dispatcher_{}", Uuid::new_v4().simple());
+    let admin = sqlx::PgPool::connect(&url)
         .await
-        .expect("truncate arena tables");
-    Some(repo)
+        .expect("test database admin connection");
+    let sql = sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}"));
+    sqlx::query(sql)
+        .execute(&admin)
+        .await
+        .expect("create isolated schema");
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{separator}options=-c%20search_path%3D{schema}");
+    let repo = ArenaRepository::connect(&scoped)
+        .await
+        .expect("test database in isolated schema");
+    repo.migrate().await.expect("migrations apply");
+    Some(TestDb {
+        repo,
+        base_url: url,
+        schema,
+    })
+}
+
+struct NoopRecovery;
+
+#[async_trait::async_trait]
+impl RecoveryDriver for NoopRecovery {
+    async fn recover(&self, _export_root: &Path) -> Result<RecoveryReport, QueueError> {
+        Ok(RecoveryReport::default())
+    }
 }
 
 async fn test_docker() -> Option<(DockerRuntime, String, String)> {
@@ -383,9 +423,10 @@ EOF
 
 #[tokio::test]
 async fn live_stub_run_claims_launches_finishes_publishes_and_indexes() {
-    let Some(repo) = test_repo().await else {
+    let Some(db) = test_repo().await else {
         return;
     };
+    let repo = db.repo.clone();
     let Some((docker, socket_volume, store_volume)) = test_docker().await else {
         return;
     };
@@ -426,7 +467,7 @@ async fn live_stub_run_claims_launches_finishes_publishes_and_indexes() {
         Arc::new(RepositoryExportState::new(repo.clone())),
     ));
     let executor = Arc::new(DockerRunExecutor::new(repo_arc, docker.clone()));
-    let recovery = Arc::new(DockerRecovery::new(repo.clone(), docker));
+    let recovery = Arc::new(NoopRecovery);
     let export_root = tempfile::tempdir().unwrap();
     let dispatcher = Arc::new(Dispatcher::new(
         dispatcher_repo,
@@ -485,10 +526,7 @@ async fn live_stub_run_claims_launches_finishes_publishes_and_indexes() {
     }));
 
     let _ = docker_cleanup(&socket_volume, &store_volume).await;
-    sqlx::query("TRUNCATE TABLE idempotency_keys, run_tokens, runs, arenas, schedules CASCADE")
-        .execute(repo.pool())
-        .await
-        .unwrap();
+    db.cleanup().await;
 }
 
 async fn docker_cleanup(socket: &str, store: &str) {

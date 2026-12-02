@@ -334,9 +334,43 @@ fn load_preview_manifest(
             ),
         });
     }
+    let actual_sha256 = sha256_file_hex(&tar_path)?;
+    if !actual_sha256.eq_ignore_ascii_case(&manifest.preview_sha256) {
+        return Err(ExportError::InvalidDocument {
+            document: "preview manifest",
+            detail: "previewSha256 does not match preview.tar.gz".into(),
+        });
+    }
     Ok(Some(manifest))
 }
 
+/// Stream a file through SHA-256 without loading the whole archive into memory.
+fn sha256_file_hex(path: &Path) -> Result<String, ExportError> {
+    let mut file = std::fs::File::open(path).map_err(|source| ExportError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|source| ExportError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Validate a manifest entry path and hash shape.
+///
+/// Entry hashes are advisory at load time: the Docker archive downloader already
+/// rejects unsafe/oversized trees, `source.tar.gz` is re-scanned before publish,
+/// and re-reading every source file here would duplicate that work. The preview
+/// archive hash is verified because it is the public artifact marker.
 fn validate_manifest_entry(entry: &ManifestEntry) -> Result<(), ExportError> {
     let path = Path::new(&entry.path);
     let mut parts = 0usize;
@@ -1971,6 +2005,7 @@ mod tests {
 
         let tar = preview.join("preview.tar.gz");
         std::fs::write(&tar, b"compressed-preview").unwrap();
+        let preview_sha256 = sha256_file_hex(&tar).unwrap();
         let preview_manifest = PreviewManifest {
             schema_version: PREVIEW_SCHEMA_VERSION,
             run_id: result.run_id.clone(),
@@ -1986,7 +2021,7 @@ mod tests {
                 build_ms: 1,
             },
             source_sha256: "b".repeat(64),
-            preview_sha256: "c".repeat(64),
+            preview_sha256,
             size_bytes: std::fs::metadata(&tar).unwrap().len(),
         };
         std::fs::write(
@@ -1996,6 +2031,17 @@ mod tests {
         .unwrap();
         let loaded = LoadedExport::load_from_dir(&private, &public, &preview).unwrap();
         assert_eq!(loaded.preview_manifest, Some(preview_manifest));
+
+        // The preview archive hash is verified, not trusted from the marker.
+        std::fs::write(&tar, b"comprezsed-preview").unwrap();
+        assert!(matches!(
+            LoadedExport::load_from_dir(&private, &public, &preview),
+            Err(ExportError::InvalidDocument {
+                document: "preview manifest",
+                ..
+            })
+        ));
+        std::fs::write(&tar, b"compressed-preview").unwrap();
 
         // Missing manifest and corrupt documents fail rather than inventing one.
         std::fs::remove_file(private.join("artifact-manifest.json")).unwrap();

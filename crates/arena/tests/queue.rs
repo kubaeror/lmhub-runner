@@ -1273,6 +1273,100 @@ async fn export_id_collision_waits_and_retries() {
 }
 
 #[tokio::test]
+async fn retryable_failed_runs_filter_kind_attempt_and_cancelled_arenas() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let outcome = repo
+        .create_arena(new_arena(&[("openai", "gpt-5.5", "high")], 1), None)
+        .await
+        .unwrap();
+    let run = repo.claim_run().await.unwrap().unwrap();
+    repo.mark_running(
+        uuid_of(&run),
+        RunContainerRef {
+            container_id: "container",
+            volume_name: "volume",
+        },
+    )
+    .await
+    .unwrap();
+    repo.mark_failed(uuid_of(&run), "spec_build", "bad spec")
+        .await
+        .unwrap();
+
+    let kinds = vec!["spec_build".to_string()];
+    let eligible = repo.retryable_failed_runs(4, &kinds).await.unwrap();
+    assert_eq!(eligible.len(), 1);
+    assert_eq!(eligible[0].id, run.id);
+
+    sqlx::query("UPDATE runs SET error_kind = 'agent_error' WHERE id = $1")
+        .bind(uuid_of(&run))
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    assert!(repo
+        .retryable_failed_runs(4, &kinds)
+        .await
+        .unwrap()
+        .is_empty());
+
+    sqlx::query("UPDATE runs SET error_kind = 'spec_build', attempt = 4 WHERE id = $1")
+        .bind(uuid_of(&run))
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    assert!(repo
+        .retryable_failed_runs(4, &kinds)
+        .await
+        .unwrap()
+        .is_empty());
+
+    sqlx::query("UPDATE runs SET attempt = 3 WHERE id = $1")
+        .bind(uuid_of(&run))
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.retryable_failed_runs(4, &kinds).await.unwrap().len(),
+        1
+    );
+
+    sqlx::query("UPDATE arenas SET status = 'cancelled' WHERE id = $1")
+        .bind(arena_uuid(outcome.arena()))
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    assert!(repo
+        .retryable_failed_runs(4, &kinds)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn release_claim_returns_a_starting_run_to_the_queue() {
+    let Some((repo, _guard)) = locked_repo().await else {
+        eprintln!("skipping: TEST_DATABASE_URL is not set");
+        return;
+    };
+    let outcome = repo
+        .create_arena(new_arena(&[("openai", "gpt-5.5", "high")], 1), None)
+        .await
+        .unwrap();
+    let claimed = repo.claim_run().await.unwrap().unwrap();
+    assert_eq!(claimed.status, RunStatus::Starting);
+    let released = repo.release_claim(uuid_of(&claimed)).await.unwrap();
+    assert_eq!(released.status, RunStatus::Queued);
+    assert!(released.container_id.is_none());
+    assert!(released.volume_name.is_none());
+    let reclaimed = repo.claim_run().await.unwrap().unwrap();
+    assert_eq!(reclaimed.id, claimed.id);
+    assert_eq!(outcome.runs()[0].id, claimed.id);
+}
+
+#[tokio::test]
 async fn recover_lists_starting_and_running_runs() {
     let Some((repo, _guard)) = locked_repo().await else {
         eprintln!("skipping: TEST_DATABASE_URL is not set");

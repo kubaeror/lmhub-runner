@@ -62,6 +62,34 @@ pub const INFRA_RETRY_BACKOFFS: &[Duration] = &[
     Duration::from_secs(5 * 60),
 ];
 
+/// Highest attempt number that may be automatically retried. Attempt 4 has
+/// exhausted the three backoffs above.
+pub const MAX_INFRA_ATTEMPT: u32 = 4;
+
+/// Error kinds that represent retryable infrastructure, not benchmark results.
+///
+/// Agent/build failure kinds are deliberately absent; they must never be
+/// requeued by the startup sweep.
+pub const INFRA_RETRY_ERROR_KINDS: &[&str] = &[
+    "arena_id",
+    "container_missing",
+    "container_start",
+    "database",
+    "docker",
+    "docker_unavailable",
+    "executor",
+    "export_download",
+    "export_invalid",
+    "mark_finished",
+    "run_id",
+    "run_state",
+    "run_token",
+    "spec_build",
+    "spec_copy",
+    "worker_exit",
+    "worker_running",
+];
+
 /// How long the dispatcher waits for a stopped worker to write/download its
 /// terminal artifacts during shutdown.
 pub const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(90);
@@ -314,6 +342,12 @@ pub trait RecoveryDriver: Send + Sync {
 #[async_trait]
 pub trait DispatcherRepository: Send + Sync {
     async fn claim_run(&self) -> Result<Option<Run>, DbError>;
+    async fn release_claim(&self, run_id: Uuid) -> Result<Run, DbError>;
+    async fn failed_runs_for_retry(
+        &self,
+        max_attempt: u32,
+        error_kinds: &[String],
+    ) -> Result<Vec<Run>, DbError>;
     async fn get_arena(&self, arena_id: Uuid) -> Result<Arena, DbError>;
     async fn get_run(&self, run_id: Uuid) -> Result<Run, DbError>;
     async fn runs_for_arena(&self, arena_id: Uuid) -> Result<Vec<Run>, DbError>;
@@ -334,6 +368,18 @@ pub trait DispatcherRepository: Send + Sync {
 impl DispatcherRepository for ArenaRepository {
     async fn claim_run(&self) -> Result<Option<Run>, DbError> {
         ArenaRepository::claim_run(self).await
+    }
+
+    async fn release_claim(&self, run_id: Uuid) -> Result<Run, DbError> {
+        ArenaRepository::release_claim(self, run_id).await
+    }
+
+    async fn failed_runs_for_retry(
+        &self,
+        max_attempt: u32,
+        error_kinds: &[String],
+    ) -> Result<Vec<Run>, DbError> {
+        ArenaRepository::retryable_failed_runs(self, max_attempt, error_kinds).await
     }
 
     async fn get_arena(&self, arena_id: Uuid) -> Result<Arena, DbError> {
@@ -664,6 +710,7 @@ impl Dispatcher {
         let mut tasks = Vec::new();
         if !shutdown.is_cancelled() {
             tasks = Arc::clone(&self).recover_startup(&shutdown).await;
+            self.requeue_failed_after_restart(&shutdown).await;
         }
         for index in 0..self.config.max_concurrent_runs {
             let dispatcher = Arc::clone(&self);
@@ -701,6 +748,36 @@ impl Dispatcher {
             }
             match self.repo.claim_run().await {
                 Ok(Some(run)) => {
+                    if shutdown.is_cancelled() {
+                        // The claim won the race with shutdown. Release it so a
+                        // fresh process can execute it; never launch a container
+                        // after the service has begun draining.
+                        match parse_run_id(&run.id) {
+                            Ok(run_id) => match self.repo.release_claim(run_id).await {
+                                Ok(released) => {
+                                    tracing::info!(
+                                        worker,
+                                        run_id = %released.id,
+                                        "released a claim that raced with shutdown"
+                                    );
+                                    self.emit_run_updated(&released);
+                                }
+                                Err(error) => tracing::warn!(
+                                    worker,
+                                    run_id = %run.id,
+                                    %error,
+                                    "could not release a shutdown-raced claim"
+                                ),
+                            },
+                            Err(error) => tracing::warn!(
+                                worker,
+                                run_id = %run.id,
+                                %error,
+                                "could not release a claim with an invalid id"
+                            ),
+                        }
+                        break;
+                    }
                     tracing::info!(
                         worker,
                         run_id = %run.id,
@@ -860,8 +937,11 @@ impl Dispatcher {
                 ),
             ));
         }
+        validate_result_identity(&loaded.report.result, &current, &arena)?;
+        let preview_present = loaded.preview_manifest.is_some();
+        require_preview_marker(&loaded.report.result, preview_present)?;
 
-        let finish = run_finish_from_result(&loaded.report.result)?;
+        let finish = run_finish_from_result(&loaded.report.result, preview_present)?;
         let finished = match self.repo.mark_finished(run_id, finish).await {
             Ok(run) => run,
             Err(DbError::InvalidTransition { .. }) => {
@@ -1139,12 +1219,28 @@ impl Dispatcher {
                             ?outcome,
                             "adopted worker finished waiting"
                         );
-                        if let Err(error) = dispatcher.complete_adopted(run, outcome).await {
-                            tracing::warn!(run_id = %handle.run_id, %error, "adopted run completion failed");
+                        if let Err(error) = dispatcher.complete_adopted(run.clone(), outcome).await
+                        {
+                            tracing::warn!(
+                                run_id = %run.id,
+                                %error,
+                                "adopted run completion failed; entering infrastructure retry"
+                            );
+                            dispatcher
+                                .handle_infrastructure_failure(&run, error, &token)
+                                .await;
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(run_id = %run.id, %error, "adopted worker wait failed");
+                        let failure = DispatchFailure::from(error);
+                        tracing::warn!(
+                            run_id = %run.id,
+                            %failure,
+                            "adopted worker wait failed; entering infrastructure retry"
+                        );
+                        dispatcher
+                            .handle_infrastructure_failure(&run, failure, &token)
+                            .await;
                     }
                 }
             }));
@@ -1154,12 +1250,90 @@ impl Dispatcher {
             if shutdown.is_cancelled() {
                 break;
             }
+            let run_id = Uuid::parse_str(&artifact.run_id).ok();
             if let Err(error) = self.recover_artifact(artifact).await {
                 tracing::warn!(%error, "could not finish a recovered artifact");
+                if let Some(run_id) = run_id {
+                    if let Ok(run) = self.repo.get_run(run_id).await {
+                        if matches!(run.status, RunStatus::Starting | RunStatus::Running) {
+                            self.handle_infrastructure_failure(&run, error, shutdown)
+                                .await;
+                        }
+                    }
+                }
             }
         }
         self.recover_local_exports(shutdown).await;
         tasks
+    }
+
+    /// Resume automatic infrastructure retries after a process restart.
+    ///
+    /// The in-memory backoff loop cannot survive a crash/shutdown, so a failed
+    /// run with attempts remaining would otherwise stay failed forever. The
+    /// repository filters agent/build error kinds out and excludes cancelled
+    /// arenas; we still re-read each run before requeueing.
+    async fn requeue_failed_after_restart(&self, shutdown: &CancellationToken) {
+        let kinds: Vec<String> = INFRA_RETRY_ERROR_KINDS
+            .iter()
+            .map(|kind| (*kind).to_string())
+            .collect();
+        let runs = match self
+            .repo
+            .failed_runs_for_retry(MAX_INFRA_ATTEMPT, &kinds)
+            .await
+        {
+            Ok(runs) => runs,
+            Err(error) => {
+                tracing::error!(%error, "could not scan failed runs for restart retries");
+                return;
+            }
+        };
+        for run in runs {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            let run_id = match Uuid::parse_str(&run.id) {
+                Ok(run_id) => run_id,
+                Err(_) => continue,
+            };
+            let current = match self.repo.get_run(run_id).await {
+                Ok(current) => current,
+                Err(_) => continue,
+            };
+            if current.status != RunStatus::Failed {
+                continue;
+            }
+            if let Ok(arena_id) = Uuid::parse_str(&current.arena_id) {
+                if let Ok(arena) = self.repo.get_arena(arena_id).await {
+                    if arena.status == crate::types::ArenaStatus::Cancelled {
+                        continue;
+                    }
+                }
+            }
+            match self.repo.retry_run(run_id).await {
+                Ok(retried) => {
+                    tracing::warn!(
+                        run_id = %current.id,
+                        new_run_id = %retried.id,
+                        attempt = retried.attempt,
+                        error_kind = current.error_kind.as_deref().unwrap_or("unknown"),
+                        "requeued an infrastructure failure after restart"
+                    );
+                    self.emit_run_updated(&retried);
+                    if let Ok(arena_id) = Uuid::parse_str(&retried.arena_id) {
+                        self.emit_arena_updated(arena_id).await;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        run_id = %current.id,
+                        %error,
+                        "could not requeue an infrastructure failure after restart"
+                    );
+                }
+            }
+        }
     }
 
     /// Repair finished runs whose export is already on disk but whose upload
@@ -1280,6 +1454,16 @@ impl Dispatcher {
                 return Ok(());
             }
             let arena = self.repo.get_arena(parse_arena_id(&run.arena_id)?).await?;
+            validate_result_identity(&loaded.report.result, &run, &arena)?;
+            if let Err(error) =
+                require_preview_marker(&loaded.report.result, loaded.preview_manifest.is_some())
+            {
+                let _ = self
+                    .repo
+                    .set_export_state(parse_run_id(&run.id)?, ExportState::Failed)
+                    .await;
+                return Err(error);
+            }
             self.publish_loaded(&run, &arena, loaded).await;
             return Ok(());
         }
@@ -1299,11 +1483,14 @@ impl Dispatcher {
                 ),
             ));
         }
-        let finish = run_finish_from_result(&loaded.report.result)?;
+        let arena = self.repo.get_arena(arena_id).await?;
+        validate_result_identity(&loaded.report.result, run, &arena)?;
+        let preview_present = loaded.preview_manifest.is_some();
+        require_preview_marker(&loaded.report.result, preview_present)?;
+        let finish = run_finish_from_result(&loaded.report.result, preview_present)?;
         let finished = self.repo.mark_finished(run_id, finish).await?;
         self.emit_run_finished(&finished);
         self.emit_arena_updated(arena_id).await;
-        let arena = self.repo.get_arena(arena_id).await?;
         self.publish_loaded(&finished, &arena, loaded).await;
         Ok(())
     }
@@ -1424,11 +1611,59 @@ fn parse_arena_id(value: &str) -> Result<Uuid, DispatchFailure> {
     Uuid::parse_str(value).map_err(|_| DispatchFailure::new("arena_id", "invalid arena UUID"))
 }
 
+/// Reject a result that belongs to a different model or task. A mislabeled
+/// export is corruption, not a benchmark result for this row.
+fn validate_result_identity(
+    result: &ResultV2,
+    run: &Run,
+    arena: &Arena,
+) -> Result<(), DispatchFailure> {
+    if result.model_id != run.model_id {
+        return Err(DispatchFailure::new(
+            "export_invalid",
+            format!(
+                "result modelId {:?} does not match run modelId {:?}",
+                result.model_id, run.model_id
+            ),
+        ));
+    }
+    if result.scenario != arena.task_id {
+        return Err(DispatchFailure::new(
+            "export_invalid",
+            format!(
+                "result scenario {:?} does not match arena task {:?}",
+                result.scenario, arena.task_id
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn require_preview_marker(
+    result: &ResultV2,
+    preview_manifest_present: bool,
+) -> Result<(), DispatchFailure> {
+    match (result.preview_available, preview_manifest_present) {
+        (true, false) => Err(DispatchFailure::new(
+            "export_invalid",
+            "result claims a preview but preview.json is missing",
+        )),
+        (false, true) => Err(DispatchFailure::new(
+            "export_invalid",
+            "preview.json exists but result.previewAvailable is false",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Map a public result document to the database terminal columns.
 ///
 /// Unknown costs stay `None`; the raw token block mirrors `statistics.tokens`
 /// so admin responses keep the same shape as a worker-written row.
-fn run_finish_from_result(result: &ResultV2) -> Result<RunFinish, DispatchFailure> {
+fn run_finish_from_result(
+    result: &ResultV2,
+    preview_manifest_present: bool,
+) -> Result<RunFinish, DispatchFailure> {
     let finished_at = OffsetDateTime::parse(&result.finished_at, &Rfc3339).map_err(|error| {
         DispatchFailure::new(
             "export_invalid",
@@ -1452,7 +1687,8 @@ fn run_finish_from_result(result: &ResultV2) -> Result<RunFinish, DispatchFailur
             )
         })
     });
-    let preview_status = if result.preview_available {
+    let preview_available = result.preview_available && preview_manifest_present;
+    let preview_status = if preview_available {
         PreviewStatus::Success
     } else {
         PreviewStatus::Unavailable
@@ -1461,7 +1697,7 @@ fn run_finish_from_result(result: &ResultV2) -> Result<RunFinish, DispatchFailur
         agent_status: result.agent_status,
         build_status: result.build_status,
         preview_status,
-        preview_available: result.preview_available,
+        preview_available,
         finished_at,
         // The worker cannot know queue wait; `mark_finished` keeps the DB
         // value when this is `None`.
@@ -1753,6 +1989,7 @@ typescript = "5.9.3"
         runs: BTreeMap<String, Run>,
         order: Vec<String>,
         next_run: Option<Run>,
+        claim_barrier: Option<CancellationToken>,
     }
 
     #[derive(Default)]
@@ -1790,6 +2027,10 @@ typescript = "5.9.3"
         fn push_order(&self, value: impl Into<String>) {
             self.lock().order.push(value.into());
         }
+
+        fn cancel_after_claim(&self, token: CancellationToken) {
+            self.lock().claim_barrier = Some(token);
+        }
     }
 
     #[async_trait]
@@ -1814,7 +2055,64 @@ typescript = "5.9.3"
                 arena.status = crate::types::ArenaStatus::Running;
             }
             state.order.push("claim".into());
+            if let Some(token) = state.claim_barrier.take() {
+                token.cancel();
+            }
             Ok(Some(run))
+        }
+
+        async fn release_claim(&self, run_id: Uuid) -> Result<Run, DbError> {
+            let mut state = self.lock();
+            let updated = {
+                let run = state
+                    .runs
+                    .get_mut(&run_id.to_string())
+                    .ok_or(DbError::RunNotFound(run_id))?;
+                if run.status != RunStatus::Starting {
+                    return Err(DbError::InvalidTransition {
+                        entity: "run",
+                        id: run_id,
+                        from: run.status.as_str().into(),
+                        to: "queued",
+                    });
+                }
+                run.status = RunStatus::Queued;
+                run.queue_ms = None;
+                run.started_at = None;
+                run.container_id = None;
+                run.volume_name = None;
+                run.clone()
+            };
+            state.order.push("release".into());
+            Ok(updated)
+        }
+
+        async fn failed_runs_for_retry(
+            &self,
+            max_attempt: u32,
+            error_kinds: &[String],
+        ) -> Result<Vec<Run>, DbError> {
+            let state = self.lock();
+            let arena_cancelled = state
+                .arena
+                .as_ref()
+                .is_some_and(|arena| arena.status == crate::types::ArenaStatus::Cancelled);
+            if arena_cancelled {
+                return Ok(Vec::new());
+            }
+            Ok(state
+                .runs
+                .values()
+                .filter(|run| {
+                    run.status == RunStatus::Failed
+                        && run.attempt < max_attempt
+                        && run
+                            .error_kind
+                            .as_ref()
+                            .is_some_and(|kind| error_kinds.contains(kind))
+                })
+                .cloned()
+                .collect())
         }
 
         async fn get_arena(&self, _arena_id: Uuid) -> Result<Arena, DbError> {
@@ -1971,6 +2269,11 @@ typescript = "5.9.3"
             retried.error_kind = None;
             retried.error_message = None;
             state.runs.insert(retried.id.clone(), retried.clone());
+            if let Some(arena) = &mut state.arena {
+                arena.status = crate::types::ArenaStatus::Running;
+                arena.finished_at = None;
+                arena.error = None;
+            }
             state.order.push("retry".into());
             Ok(retried)
         }
@@ -2000,6 +2303,7 @@ typescript = "5.9.3"
         launch_failures: Mutex<usize>,
         wait_outcome: Mutex<WaitOutcome>,
         wait_cancel: Mutex<bool>,
+        corrupt_finish: Mutex<bool>,
     }
 
     impl FakeExecutor {
@@ -2010,6 +2314,7 @@ typescript = "5.9.3"
                 launch_failures: Mutex::new(0),
                 wait_outcome: Mutex::new(WaitOutcome::Exited),
                 wait_cancel: Mutex::new(false),
+                corrupt_finish: Mutex::new(false),
             }
         }
 
@@ -2023,6 +2328,10 @@ typescript = "5.9.3"
 
         fn cancel_on_wait(&self) {
             *self.wait_cancel.lock().unwrap() = true;
+        }
+
+        fn corrupt_finish(&self) {
+            *self.corrupt_finish.lock().unwrap() = true;
         }
     }
 
@@ -2094,11 +2403,15 @@ typescript = "5.9.3"
                 .unwrap(),
             )
             .unwrap();
-            std::fs::write(
-                public.join("result.json"),
-                serde_json::to_vec(&result).unwrap(),
-            )
-            .unwrap();
+            if *self.corrupt_finish.lock().unwrap() {
+                std::fs::write(public.join("result.json"), b"{corrupt").unwrap();
+            } else {
+                std::fs::write(
+                    public.join("result.json"),
+                    serde_json::to_vec(&result).unwrap(),
+                )
+                .unwrap();
+            }
             std::fs::write(private.join("source.tar.gz"), b"tar").unwrap();
             std::fs::write(private.join("statistics.json"), b"{}").unwrap();
             std::fs::write(private.join("events.jsonl"), b"").unwrap();
@@ -2564,5 +2877,219 @@ typescript = "5.9.3"
             .await
             .expect("dispatcher stops on shutdown")
             .unwrap();
+    }
+
+    #[test]
+    fn infrastructure_backoff_schedule_is_exact_and_exhausts() {
+        assert_eq!(
+            INFRA_RETRY_BACKOFFS,
+            &[
+                Duration::from_secs(30),
+                Duration::from_secs(120),
+                Duration::from_secs(300)
+            ]
+        );
+        let task_run = run("5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d");
+        let harness = harness(result(&task_run), INFRA_RETRY_BACKOFFS.to_vec());
+        assert_eq!(
+            harness.dispatcher.retry_delay(1),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            harness.dispatcher.retry_delay(2),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            harness.dispatcher.retry_delay(3),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(harness.dispatcher.retry_delay(4), None);
+        assert_eq!(harness.dispatcher.retry_delay(0), None);
+    }
+
+    #[test]
+    fn preview_availability_requires_a_manifest_marker() {
+        let task_run = run("5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d");
+        let mut claimed_result = result(&task_run);
+        claimed_result.preview_available = true;
+        let with_marker = run_finish_from_result(&claimed_result, true).unwrap();
+        assert!(with_marker.preview_available);
+        assert_eq!(with_marker.preview_status, PreviewStatus::Success);
+        let without_marker = run_finish_from_result(&claimed_result, false).unwrap();
+        assert!(!without_marker.preview_available);
+        assert_eq!(without_marker.preview_status, PreviewStatus::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn adopted_worker_with_a_corrupt_export_is_failed_and_retried() {
+        let task_run = run("5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d");
+        let result = result(&task_run);
+        let dir = tempfile::tempdir().unwrap();
+        let (prompt, hash) = task_dir(&dir.path().join("tasks"));
+        let arena = arena(&prompt, &hash);
+        let mut running = run(&arena.id);
+        running.status = RunStatus::Running;
+        running.container_id = Some("container".into());
+        running.volume_name = Some("volume".into());
+        let repo = Arc::new(MemoryDispatcherRepository::new(
+            arena,
+            vec![running.clone()],
+        ));
+        let executor = Arc::new(FakeExecutor::new(Arc::clone(&repo), result));
+        executor.corrupt_finish();
+        let dispatcher = Arc::new(
+            Dispatcher::new(
+                repo.clone(),
+                executor,
+                Arc::new(RecordingPublisher {
+                    repo: Arc::clone(&repo),
+                    fail: Mutex::new(false),
+                }),
+                Arc::new(FakeRecovery {
+                    report: Mutex::new(Some(RecoveryReport {
+                        adopted: vec![ContainerHandle {
+                            container_id: "container".into(),
+                            container_name: format!("arena-run-{}", running.id),
+                            run_id: running.id.clone(),
+                            arena_id: running.arena_id.clone(),
+                            volume_name: Some("volume".into()),
+                        }],
+                        ..RecoveryReport::default()
+                    })),
+                }),
+                Arc::new(catalog()),
+                Arc::new(config()),
+                dir.path().join("tasks"),
+                EventHub::default(),
+                dir.path().join("exports"),
+            )
+            .with_retry_backoffs(vec![Duration::ZERO]),
+        );
+        let token = CancellationToken::new();
+        let tasks = Arc::clone(&dispatcher).recover_startup(&token).await;
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let failed = repo.run(&running.id);
+        assert_eq!(failed.status, RunStatus::Failed);
+        assert_eq!(failed.error_kind.as_deref(), Some("export_invalid"));
+        let retried = repo.run("11111111-2222-4333-8444-555555555555");
+        assert_eq!(retried.status, RunStatus::Queued);
+        assert_eq!(retried.attempt, 2);
+    }
+
+    #[tokio::test]
+    async fn restart_requeues_infrastructure_failures_only() {
+        let task_run = run("5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d");
+        let result = result(&task_run);
+        let dir = tempfile::tempdir().unwrap();
+        let (prompt, hash) = task_dir(&dir.path().join("tasks"));
+        let mut arena = arena(&prompt, &hash);
+        arena.status = crate::types::ArenaStatus::Failed;
+        let mut infra = run(&arena.id);
+        infra.status = RunStatus::Failed;
+        infra.attempt = 1;
+        infra.error_kind = Some("spec_build".into());
+        infra.error_message = Some("stale task".into());
+        let mut agent = run(&arena.id);
+        agent.id = "22222222-3333-4444-8555-666666666666".into();
+        agent.status = RunStatus::Failed;
+        agent.attempt = 1;
+        agent.error_kind = Some("agent_error".into());
+        let repo = Arc::new(MemoryDispatcherRepository::new(
+            arena,
+            vec![infra.clone(), agent.clone()],
+        ));
+        let dispatcher = Arc::new(
+            Dispatcher::new(
+                repo.clone(),
+                Arc::new(FakeExecutor::new(Arc::clone(&repo), result)),
+                Arc::new(RecordingPublisher {
+                    repo: Arc::clone(&repo),
+                    fail: Mutex::new(false),
+                }),
+                Arc::new(FakeRecovery {
+                    report: Mutex::new(None),
+                }),
+                Arc::new(catalog()),
+                Arc::new(config()),
+                dir.path().join("tasks"),
+                EventHub::default(),
+                dir.path().join("exports"),
+            )
+            .with_retry_backoffs(vec![Duration::ZERO]),
+        );
+        dispatcher
+            .requeue_failed_after_restart(&CancellationToken::new())
+            .await;
+        let retried = repo.run("11111111-2222-4333-8444-555555555555");
+        assert_eq!(retried.status, RunStatus::Queued);
+        assert_eq!(retried.attempt, 2);
+        assert_eq!(repo.run(&agent.id).status, RunStatus::Failed);
+        assert_eq!(
+            repo.lock().arena.as_ref().unwrap().status,
+            crate::types::ArenaStatus::Running,
+            "the arena is reopened by the queued retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn result_claiming_a_missing_preview_is_rejected_before_mark_finished() {
+        let task_run = run("5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d");
+        let mut claimed_result = result(&task_run);
+        claimed_result.preview_available = true;
+        let harness = harness(claimed_result, vec![Duration::ZERO]);
+        let claimed = harness.dispatcher.repo.claim_run().await.unwrap().unwrap();
+        let error = harness
+            .dispatcher
+            .execute_run(&claimed, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, "export_invalid");
+        assert!(error.message.contains("preview"), "{}", error.message);
+        assert_eq!(
+            harness.repo.run(&claimed.id).status,
+            RunStatus::Running,
+            "mark_finished must not run for a rejected export"
+        );
+    }
+
+    #[tokio::test]
+    async fn mislabeled_exports_are_rejected() {
+        let task_run = run("5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d");
+        for mutate in [
+            |result: &mut ResultV2| result.model_id = "other-model".into(),
+            |result: &mut ResultV2| result.scenario = "other-task".into(),
+        ] {
+            let mut result = result(&task_run);
+            mutate(&mut result);
+            let harness = harness(result, vec![Duration::ZERO]);
+            let claimed = harness.dispatcher.repo.claim_run().await.unwrap().unwrap();
+            let error = harness
+                .dispatcher
+                .execute_run(&claimed, &CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, "export_invalid");
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_claim_releases_instead_of_launching() {
+        let task_run = run("5a4b3c2d-1e0f-4a5b-8c7d-9e0f1a2b3c4d");
+        let harness = harness(result(&task_run), vec![Duration::ZERO]);
+        let token = CancellationToken::new();
+        harness.repo.cancel_after_claim(token.clone());
+        let dispatcher = Arc::clone(&harness.dispatcher);
+        let worker_token = token.clone();
+        let task = tokio::spawn(async move { dispatcher.run(worker_token).await });
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("dispatcher stops")
+            .unwrap();
+        let run = harness.repo.run("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0");
+        assert_eq!(run.status, RunStatus::Queued);
+        assert!(harness.repo.order().contains(&"release".to_string()));
+        assert!(!harness.repo.order().contains(&"launch".to_string()));
     }
 }

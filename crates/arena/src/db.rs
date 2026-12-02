@@ -977,6 +977,60 @@ impl ArenaRepository {
         rows.into_iter().map(DbRun::into_contract).collect()
     }
 
+    /// Failed runs eligible for an automatic infrastructure retry.
+    ///
+    /// Only explicitly infrastructure error kinds are returned; agent/build
+    /// failures are benchmark results and must never be retried. A cancelled
+    /// arena is excluded even if a run failed before the cancel landed.
+    pub async fn retryable_failed_runs(
+        &self,
+        max_attempt: u32,
+        error_kinds: &[String],
+    ) -> Result<Vec<Run>, DbError> {
+        let max_attempt = i32::try_from(max_attempt)
+            .map_err(|_| DbError::InvalidInput("max_attempt does not fit a Postgres int".into()))?;
+        let rows: Vec<DbRun> = sqlx::query_as(concat!(
+            "SELECT ",
+            run_columns_qualified!(),
+            " FROM runs AS r JOIN arenas AS a ON a.id = r.arena_id \
+             WHERE r.status = 'failed' AND r.attempt < $1 \
+             AND a.status <> 'cancelled' AND r.error_kind = ANY($2) \
+             ORDER BY r.created_at ASC, r.id ASC"
+        ))
+        .bind(max_attempt)
+        .bind(error_kinds.to_vec())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(DbRun::into_contract).collect()
+    }
+
+    /// Return a claimed-but-not-launched run to the queue.
+    ///
+    /// Used when shutdown wins the race after [`Self::claim_run`] but before a
+    /// container exists. No container identity is ever written by the claim, so
+    /// the released row cannot point at an orphan.
+    pub async fn release_claim(&self, run_id: Uuid) -> Result<Run, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<DbRun> = sqlx::query_as(update_runs_returning!(
+            "UPDATE runs SET status = 'queued', queue_ms = NULL, started_at = NULL, \
+                 container_id = NULL, volume_name = NULL \
+             WHERE id = $1 AND status = 'starting'"
+        ))
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            let from = run_status_tx(&mut tx, run_id).await?;
+            return Err(invalid_transition("run", run_id, from, "queued"));
+        };
+        let run = row.into_contract()?;
+        let arena_id =
+            Uuid::parse_str(&run.arena_id).map_err(|_| DbError::InvalidRow("arena_id"))?;
+        refresh_arena_tx(&mut tx, arena_id).await?;
+        tx.commit().await?;
+        Ok(run)
+    }
+
     /// Update upload/reconciliation state.
     ///
     /// `indexed` is terminal: only the index updater may set it, and nothing may
