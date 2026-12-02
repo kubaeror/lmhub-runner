@@ -188,6 +188,40 @@ function runPath(id: string): string {
   return `${API_PREFIX}/runs/${encodeURIComponent(id)}`;
 }
 
+/**
+ * Asset URLs come from API documents. Resolve them and refuse anything that
+ * would send the bearer token off-origin or outside the same-origin `/api/`
+ * proxy. The returned path is relative so `fetch` keeps its existing
+ * same-origin/cache behavior.
+ */
+function resolveApiAssetUrl(url: string): string {
+  const origin =
+    typeof window !== "undefined" && window.location.origin !== "null"
+      ? window.location.origin
+      : "http://localhost";
+  let resolved: URL;
+  try {
+    resolved = new URL(url, origin);
+  } catch {
+    throw new ApiError("Asset URL is not a valid URL", {
+      status: 0,
+      code: "unsafe_asset_url",
+    });
+  }
+  if (
+    resolved.origin !== origin ||
+    resolved.username !== "" ||
+    resolved.password !== "" ||
+    !resolved.pathname.startsWith(`${API_PREFIX}/`)
+  ) {
+    throw new ApiError(
+      `Refusing to send the bearer token to ${resolved.origin}${resolved.pathname}`,
+      { status: 0, code: "unsafe_asset_url" },
+    );
+  }
+  return `${resolved.pathname}${resolved.search}`;
+}
+
 export async function getHealth(
   token?: string,
   signal?: AbortSignal,
@@ -266,7 +300,7 @@ export async function getManifestAt(
   url: string,
   signal?: AbortSignal,
 ): Promise<ArtifactManifest> {
-  const response = await perform(url, { signal });
+  const response = await perform(resolveApiAssetUrl(url), { signal });
   return parseJson<ArtifactManifest>(response);
 }
 
@@ -274,7 +308,10 @@ export async function getLogAt(
   url: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  const response = await perform(url, { signal, accept: "text/plain" });
+  const response = await perform(resolveApiAssetUrl(url), {
+    signal,
+    accept: "text/plain",
+  });
   return response.text();
 }
 
@@ -294,7 +331,7 @@ export async function downloadAt(
   url: string,
   signal?: AbortSignal,
 ): Promise<Blob> {
-  const response = await perform(url, {
+  const response = await perform(resolveApiAssetUrl(url), {
     signal,
     accept: "application/gzip",
   });

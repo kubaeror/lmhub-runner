@@ -73,8 +73,8 @@ describe("NewArenaPage", () => {
     expect(post?.headers.get("authorization")).toBe("Bearer test-token-123");
   });
 
-  it("shows the API's duplicate-model 422 error", async () => {
-    installApiMock([
+  it("shows the API's duplicate-model 422 error and omits a blank budget", async () => {
+    const api = installApiMock([
       { path: "/api/tasks", respond: () => jsonResponse(tasksResponse()) },
       { path: "/api/catalog", respond: () => jsonResponse(catalogResponse()) },
       {
@@ -98,6 +98,17 @@ describe("NewArenaPage", () => {
     expect(alert).toHaveTextContent(
       "duplicate model openai/gpt-5 with reasoning high",
     );
+    const post = api.calls.find(
+      (call) => call.method === "POST" && call.url.pathname === "/api/arenas",
+    );
+    const body = JSON.parse(post?.body ?? "null") as Record<string, unknown>;
+    expect(body).toEqual({
+      name: "My arena",
+      taskId: "website",
+      models: [{ providerId: "openai", modelId: "gpt-5", reasoning: "high" }],
+      repetitions: 2,
+    });
+    expect(Object.prototype.hasOwnProperty.call(body, "maxCostUsd")).toBe(false);
     expect(screen.getByRole("button", { name: "Create arena" })).toBeEnabled();
     expect(screen.queryByText(/Created arena/)).not.toBeInTheDocument();
   });

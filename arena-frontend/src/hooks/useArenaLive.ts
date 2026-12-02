@@ -15,8 +15,16 @@ export interface RunLogLine {
 export interface UseArenaLiveOptions {
   arenaId: string;
   enabled?: boolean;
-  /** Re-fetch the authoritative arena document. Must be safe to call often. */
+  /**
+   * Re-fetch the authoritative arena document. Must be safe to call often and
+   * should reject when the refresh fails so `onRefreshError` can fire.
+   */
   onRefresh: () => void | Promise<void>;
+  /**
+   * Called when a background refresh (polling or event-driven) fails. The
+   * page should surface that the visible snapshot may be stale.
+   */
+  onRefreshError?: (error: unknown) => void;
   onEvent?: (event: ArenaEvent) => void;
   /** Polling fallback cadence while SSE is unavailable. */
   pollIntervalMs?: number;
@@ -46,6 +54,7 @@ export function useArenaLive({
   arenaId,
   enabled = true,
   onRefresh,
+  onRefreshError,
   onEvent,
   pollIntervalMs = DEFAULT_POLL_MS,
   reconnectBaseMs = DEFAULT_RECONNECT_MS,
@@ -55,8 +64,10 @@ export function useArenaLive({
   const [mode, setMode] = useState<LiveMode>("connecting");
   const [logs, setLogs] = useState<RunLogLine[]>([]);
   const refreshRef = useRef(onRefresh);
+  const refreshErrorRef = useRef(onRefreshError);
   const eventRef = useRef(onEvent);
   refreshRef.current = onRefresh;
+  refreshErrorRef.current = onRefreshError;
   eventRef.current = onEvent;
 
   useEffect(() => {
@@ -82,16 +93,23 @@ export function useArenaLive({
       }
     };
 
+    const runRefresh = async () => {
+      try {
+        await refreshRef.current();
+      } catch (cause) {
+        if (!disposed) {
+          refreshErrorRef.current?.(cause);
+        }
+      }
+    };
+
     const pollOnce = async () => {
       if (disposed || pollInFlight) {
         return;
       }
       pollInFlight = true;
       try {
-        await refreshRef.current();
-      } catch {
-        // The page owns its error state; polling keeps trying quietly. A 401
-        // clears the token globally and unmounts this effect.
+        await runRefresh();
       } finally {
         pollInFlight = false;
       }
@@ -117,7 +135,7 @@ export function useArenaLive({
       }
       refreshTimer = window.setTimeout(() => {
         refreshTimer = undefined;
-        void refreshRef.current();
+        void runRefresh();
       }, 100);
     };
 

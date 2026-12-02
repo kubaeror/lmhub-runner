@@ -72,6 +72,10 @@ function cacheRate(value: number | null): string {
   return value === null ? "—" : formatPercent(value * 100);
 }
 
+function cacheTokens(value: number | null): string {
+  return value === null ? "unknown" : value.toLocaleString();
+}
+
 function ResultSummary({ result }: { result: ResultV2 }) {
   const { tokenUsage, phases, toolStats } = result;
   const phasesList = [
@@ -110,7 +114,7 @@ function ResultSummary({ result }: { result: ResultV2 }) {
           <Stat
             label="Cache"
             value={cacheRate(tokenUsage.cacheHitRate)}
-            hint={`${(tokenUsage.cacheReadTokens ?? 0).toLocaleString()} read / ${(tokenUsage.cacheWriteTokens ?? 0).toLocaleString()} write`}
+            hint={`${cacheTokens(tokenUsage.cacheReadTokens)} read / ${cacheTokens(tokenUsage.cacheWriteTokens)} write`}
           />
           <Stat
             label="Duration"
@@ -330,13 +334,22 @@ function ManifestNodeList({
   );
 }
 
-export function RunDetailPage() {
+export interface RunDetailPageProps {
+  /** Tests shorten the auto-refresh cadence; production keeps 3 s. */
+  refreshIntervalMs?: number;
+}
+
+type LoadResult = { ok: true } | { ok: false; error: unknown };
+
+export function RunDetailPage({
+  refreshIntervalMs = 3000,
+}: RunDetailPageProps = {}) {
   const { id } = useParams();
   const runId = id ?? "";
   const [run, setRun] = useState<RunDetail | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [reloadKey, setReloadKey] = useState(0);
+  const [initialError, setInitialError] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [logs, setLogs] = useState<Record<"build" | "install", LogState>>({
     build: EMPTY_LOG,
     install: EMPTY_LOG,
@@ -347,58 +360,117 @@ export function RunDetailPage() {
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const fileAbortRef = useRef<AbortController | null>(null);
+  const requestRef = useRef<AbortController | null>(null);
+  const runRef = useRef<RunDetail | null>(null);
+  const mountedRef = useRef(true);
+  const inFlightRef = useRef(false);
+  const queuedRefreshRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestRef.current?.abort();
+      fileAbortRef.current?.abort();
+    };
+  }, []);
+
+  const loadRun = useCallback(
+    async (initial: boolean): Promise<LoadResult> => {
+      if (!runId || !mountedRef.current) {
+        return { ok: false, error: new Error("Missing run id.") };
+      }
+      if (inFlightRef.current) {
+        queuedRefreshRef.current = true;
+        return { ok: true };
+      }
+      inFlightRef.current = true;
+      const controller = new AbortController();
+      requestRef.current = controller;
+      if (initial) {
+        setLoading(true);
+        setInitialError(null);
+      }
+      try {
+        const next = await getRun(runId, controller.signal);
+        if (!mountedRef.current || controller.signal.aborted) {
+          return { ok: true };
+        }
+        runRef.current = next;
+        setRun(next);
+        setInitialError(null);
+        setRefreshError(null);
+        return { ok: true };
+      } catch (cause) {
+        if (!mountedRef.current || controller.signal.aborted) {
+          return { ok: true };
+        }
+        const message = errorMessage(cause);
+        if (runRef.current) {
+          setRefreshError(message);
+        } else {
+          setInitialError(message);
+        }
+        return { ok: false, error: cause };
+      } finally {
+        if (requestRef.current === controller) {
+          requestRef.current = null;
+          inFlightRef.current = false;
+          if (mountedRef.current && queuedRefreshRef.current) {
+            queuedRefreshRef.current = false;
+            void loadRun(false);
+          }
+        }
+        if (mountedRef.current && initial) {
+          setLoading(false);
+        }
+      }
+    },
+    [runId],
+  );
 
   useEffect(() => {
     // Route changes must never show the previous run while the new one loads.
+    requestRef.current?.abort();
+    requestRef.current = null;
+    inFlightRef.current = false;
+    queuedRefreshRef.current = false;
+    fileAbortRef.current?.abort();
+    fileAbortRef.current = null;
+    runRef.current = null;
     setRun(null);
+    setInitialError(null);
+    setRefreshError(null);
     setSelectedFile({ status: "idle" });
     setDownloadError(null);
     setLogs({ build: EMPTY_LOG, install: EMPTY_LOG });
     setManifest({ status: "loading" });
     setActiveLog("build");
-  }, [runId]);
-
-  useEffect(() => {
     if (!runId) {
       setLoading(false);
-      setError("Missing run id.");
+      setInitialError("Missing run id.");
       return;
     }
-    const controller = new AbortController();
-    let disposed = false;
     setLoading(true);
-    setError(null);
-    getRun(runId, controller.signal)
-      .then((next) => {
-        if (!disposed) {
-          setRun(next);
-        }
-      })
-      .catch((cause: unknown) => {
-        if (!disposed && !controller.signal.aborted) {
-          setError(errorMessage(cause));
-        }
-      })
-      .finally(() => {
-        if (!disposed) {
-          setLoading(false);
-        }
-      });
-    return () => {
-      disposed = true;
-      controller.abort();
-    };
-  }, [runId, reloadKey]);
+    void loadRun(true);
+  }, [runId, loadRun]);
 
   useEffect(() => {
-    if (!run || (run.status !== "queued" && run.status !== "starting" && run.status !== "running")) {
+    if (
+      !run ||
+      (run.status !== "queued" &&
+        run.status !== "starting" &&
+        run.status !== "running")
+    ) {
       return;
     }
     const timer = window.setInterval(() => {
-      setReloadKey((key) => key + 1);
-    }, 3000);
+      // `loadRun` skips or queues when a request is already in flight, so a
+      // slow request is never cancelled by the polling cadence.
+      void loadRun(false);
+    }, Math.max(250, refreshIntervalMs));
     return () => window.clearInterval(timer);
-  }, [run]);
+  }, [run?.id, run?.status, loadRun, refreshIntervalMs]);
 
   useEffect(() => {
     if (!run) {
@@ -475,12 +547,6 @@ export function RunDetailPage() {
     };
   }, [run?.id, run?.status]);
 
-  useEffect(() => {
-    return () => {
-      fileAbortRef.current?.abort();
-    };
-  }, []);
-
   const selectFile = useCallback(
     async (node: ManifestFileNode) => {
       if (!run) {
@@ -553,7 +619,7 @@ export function RunDetailPage() {
     return <LoadingState label="Loading run…" />;
   }
 
-  if (error && !run) {
+  if (initialError && !run) {
     return (
       <div>
         <PageHeader
@@ -567,13 +633,16 @@ export function RunDetailPage() {
             </Link>
           }
         />
-        <ErrorState message={error} onRetry={() => setReloadKey((key) => key + 1)} />
+        <ErrorState
+          message={initialError}
+          onRetry={() => void loadRun(true)}
+        />
       </div>
     );
   }
 
   if (!run) {
-    return <ErrorState message="Run not found." />;
+    return <ErrorState message={initialError ?? "Run not found."} />;
   }
 
   const log = logs[activeLog];
@@ -606,7 +675,7 @@ export function RunDetailPage() {
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => setReloadKey((key) => key + 1)}
+              onClick={() => void loadRun(false)}
             >
               Refresh
             </Button>
@@ -635,6 +704,25 @@ export function RunDetailPage() {
         ) : null}
       </div>
 
+      {refreshError ? (
+        <div className="mb-4">
+          <InlineAlert tone="amber">
+            <span className="flex flex-wrap items-center gap-2">
+              <span>
+                Live refresh failed: {refreshError}. Showing the last loaded
+                snapshot.
+              </span>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void loadRun(false)}
+              >
+                Retry refresh
+              </Button>
+            </span>
+          </InlineAlert>
+        </div>
+      ) : null}
       {downloadError ? <InlineAlert>{downloadError}</InlineAlert> : null}
 
       <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">

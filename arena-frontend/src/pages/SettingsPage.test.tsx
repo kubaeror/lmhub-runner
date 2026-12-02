@@ -52,6 +52,9 @@ describe("SettingsPage", () => {
     await user.click(within(dialog).getByRole("button", { name: "Force reindex" }));
 
     expect(await screen.findByText("Reindex complete")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Reindex public index" }),
+    ).toHaveFocus();
     const post = api.calls.find(
       (call) => call.method === "POST" && call.url.pathname === "/api/reindex",
     );

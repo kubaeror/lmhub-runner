@@ -73,6 +73,7 @@ function LiveIndicator({ mode }: { mode: LiveMode }) {
 }
 
 type ConfirmKind = "cancel" | "retry" | null;
+type LoadResult = { ok: true } | { ok: false; error: unknown };
 
 export interface ArenaDetailPageProps {
   /** Tests shorten the fallback polling cadence; production keeps 2 s. */
@@ -84,13 +85,15 @@ export function ArenaDetailPage({ pollIntervalMs }: ArenaDetailPageProps) {
   const arenaId = id ?? "";
   const [arena, setArena] = useState<ArenaDetail | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [initialError, setInitialError] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmKind, setConfirmKind] = useState<ConfirmKind>(null);
   const [actionPending, setActionPending] = useState(false);
   const aliveRef = useRef(true);
   const sequenceRef = useRef(0);
+  const arenaRef = useRef<ArenaDetail | null>(null);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -100,62 +103,78 @@ export function ArenaDetailPage({ pollIntervalMs }: ArenaDetailPageProps) {
   }, []);
 
   const load = useCallback(
-    async (showLoading: boolean) => {
+    async (showLoading: boolean): Promise<LoadResult> => {
       if (!arenaId) {
-        return;
+        return { ok: false, error: new Error("Missing arena id.") };
       }
       const sequence = sequenceRef.current + 1;
       sequenceRef.current = sequence;
       if (showLoading) {
         setLoading(true);
-        setError(null);
+        setInitialError(null);
       }
       try {
         const next = await getArena(arenaId);
         if (!aliveRef.current || sequenceRef.current !== sequence) {
-          return;
+          return { ok: true };
         }
+        arenaRef.current = next;
         setArena(next);
-        setError(null);
+        setInitialError(null);
+        setRefreshError(null);
+        return { ok: true };
       } catch (cause) {
-        if (
-          aliveRef.current &&
-          sequenceRef.current === sequence &&
-          (showLoading || !arena)
-        ) {
-          setError(errorMessage(cause));
+        if (!aliveRef.current || sequenceRef.current !== sequence) {
+          return { ok: true };
         }
+        const message = errorMessage(cause);
+        if (arenaRef.current) {
+          setRefreshError(message);
+        } else {
+          setInitialError(message);
+        }
+        return { ok: false, error: cause };
       } finally {
         if (aliveRef.current && sequenceRef.current === sequence && showLoading) {
           setLoading(false);
         }
       }
     },
-    [arenaId, arena],
+    [arenaId],
   );
 
   useEffect(() => {
     sequenceRef.current += 1;
+    arenaRef.current = null;
     setArena(null);
+    setInitialError(null);
+    setRefreshError(null);
     setActionError(null);
     setNotice(null);
     setConfirmKind(null);
     if (!arenaId) {
       setLoading(false);
-      setError("Missing arena id.");
+      setInitialError("Missing arena id.");
       return;
     }
     setLoading(true);
-    setError(null);
     void load(true);
-    // `load` changes with the arena snapshot; the id drives a new fetch.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [arenaId]);
+  }, [arenaId, load]);
 
   const { mode, logs } = useArenaLive({
     arenaId,
     enabled: Boolean(arenaId) && arena !== null,
-    onRefresh: () => load(false),
+    onRefresh: async () => {
+      const result = await load(false);
+      if (!result.ok) {
+        throw result.error;
+      }
+    },
+    onRefreshError: (cause) => {
+      if (arenaRef.current) {
+        setRefreshError(errorMessage(cause));
+      }
+    },
     pollIntervalMs,
   });
 
@@ -198,7 +217,7 @@ export function ArenaDetailPage({ pollIntervalMs }: ArenaDetailPageProps) {
     return <LoadingState label="Loading arena…" />;
   }
 
-  if (error && !arena) {
+  if (initialError && !arena) {
     return (
       <div>
         <PageHeader
@@ -212,7 +231,7 @@ export function ArenaDetailPage({ pollIntervalMs }: ArenaDetailPageProps) {
             </Link>
           }
         />
-        <ErrorState message={error} onRetry={() => void load(true)} />
+        <ErrorState message={initialError} onRetry={() => void load(true)} />
       </div>
     );
   }
@@ -277,10 +296,22 @@ export function ArenaDetailPage({ pollIntervalMs }: ArenaDetailPageProps) {
           <InlineAlert tone="emerald">{notice}</InlineAlert>
         </div>
       ) : null}
-      {error ? (
+      {refreshError ? (
         <div className="mb-4">
           <InlineAlert tone="amber">
-            Live refresh failed: {error}. Showing the last loaded snapshot.
+            <span className="flex flex-wrap items-center gap-2">
+              <span>
+                Live refresh failed: {refreshError}. Showing the last loaded
+                snapshot.
+              </span>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void load(true)}
+              >
+                Retry refresh
+              </Button>
+            </span>
           </InlineAlert>
         </div>
       ) : null}

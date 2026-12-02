@@ -3,7 +3,12 @@ import { Route, Routes } from "react-router";
 import { describe, expect, it } from "vitest";
 import { ArenaDetailPage } from "@/pages/ArenaDetailPage";
 import { arenaDetail, runRow } from "@/test/fixtures";
-import { installApiMock, jsonResponse, sseResponse } from "@/test/mockApi";
+import {
+  errorResponse,
+  installApiMock,
+  jsonResponse,
+  sseResponse,
+} from "@/test/mockApi";
 import { renderWithAuth } from "@/test/render";
 
 function arenaRoutes(pollIntervalMs: number) {
@@ -84,6 +89,53 @@ describe("ArenaDetailPage", () => {
       },
       { timeout: 1500 },
     );
+  });
+
+  it("shows and clears a stale-snapshot alert across failed and successful refreshes", async () => {
+    let detailCalls = 0;
+    let failRefresh = true;
+    const api = installApiMock([
+      {
+        path: "/api/arenas/arena-1",
+        respond: () => {
+          detailCalls += 1;
+          if (detailCalls === 1) {
+            return jsonResponse(arenaDetail());
+          }
+          return failRefresh
+            ? errorResponse(503, "backend unavailable", "s3_unavailable")
+            : jsonResponse(arenaDetail());
+        },
+      },
+      {
+        path: "/api/arenas/arena-1/events",
+        respond: (request) =>
+          sseResponse([], { failAfter: true, signal: request.signal }),
+      },
+    ]);
+
+    renderWithAuth(arenaRoutes(25), { route: "/arenas/arena-1" });
+
+    expect(
+      await screen.findByText(/Live refresh failed: backend unavailable/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Showing the last loaded snapshot/)).toBeInTheDocument();
+    expect(screen.getByText("gpt-5")).toBeInTheDocument();
+    expect(screen.queryByText("Something went wrong")).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        api.calls.filter((call) => call.url.pathname === "/api/arenas/arena-1")
+          .length,
+      ).toBeGreaterThan(1);
+    });
+
+    failRefresh = false;
+    await waitFor(() => {
+      expect(
+        screen.queryByText(/Live refresh failed: backend unavailable/),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("gpt-5")).toBeInTheDocument();
   });
 
   it("appends live run.log lines from SSE", async () => {
