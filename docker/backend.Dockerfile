@@ -52,10 +52,10 @@ RUN groupadd --gid 1001 agent \
         --no-create-home --shell /usr/sbin/nologin agent \
     && groupadd --gid 1002 arena-llm
 
-RUN mkdir -p /work/workspace /work/artifacts /work/.home /work/tmp /work/.pnpm-store \
+RUN mkdir -p /work/workspace /work/screenshots /work/artifacts /work/.home /work/tmp /work/.pnpm-store \
     && chown agent:agent /work/workspace /work/.home /work/tmp \
-    && chown root:root /work/artifacts \
-    && chmod 0777 /work/workspace \
+    && chown root:root /work/screenshots /work/artifacts \
+    && chmod 0777 /work/workspace /work/screenshots \
     && chmod 0700 /work/artifacts /work/.home /work/tmp \
     && chmod 0755 /opt/arena /opt/arena/scripts \
     && chmod 0755 /opt/arena/scripts/preview-screenshot.cjs
@@ -66,6 +66,10 @@ RUN mkdir -p /work/workspace /work/artifacts /work/.home /work/tmp /work/.pnpm-s
 # sets umask 0000 for the agent phase, so root-created entries are 0666/0777
 # inside this isolated container. Private state stays 0700: /work/artifacts
 # (including the root-owned capture directory) is never agent-writable.
+#
+# /work/screenshots is root-owned 0777: Chromium runs as the agent and writes
+# the PNGs, then the root worker must read and remove them. The agent-owned
+# 0700 TMPDIR cannot be traversed by root without DAC_OVERRIDE.
 #
 # Why screenshots do not use RLIMIT_AS: Chromium reserves several GiB of
 # virtual address space before rendering and crashes with SIGTRAP under a

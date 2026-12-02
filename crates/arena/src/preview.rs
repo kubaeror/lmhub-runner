@@ -69,9 +69,13 @@ pub struct PreviewContext<'a> {
     pub out_dir: &'a Path,
     pub preview_dir: &'a Path,
     pub tmp_dir: &'a Path,
-    /// Root-owned capture directory; screenshots still write their PNGs to
-    /// the agent-owned `tmp_dir`.
+    /// Root-owned capture directory for the screenshot command's
+    /// stdout/stderr.
     pub capture_dir: &'a Path,
+    /// Agent-writable, root-readable directory for the PNG outputs. The
+    /// worker cannot traverse the agent-owned 0700 TMPDIR (no DAC_OVERRIDE),
+    /// so screenshots cannot be read from there.
+    pub screenshot_dir: &'a Path,
     pub home_dir: &'a Path,
     pub export_run_id: &'a str,
     pub provider_id: &'a str,
@@ -177,6 +181,7 @@ pub struct ScreenshotRequest<'a> {
     pub out_dir: &'a Path,
     pub tmp_dir: &'a Path,
     pub capture_dir: &'a Path,
+    pub screenshot_dir: &'a Path,
     pub home_dir: &'a Path,
     pub run_as_uid: Option<u32>,
     pub run_as_gid: Option<u32>,
@@ -198,11 +203,12 @@ pub struct PlaywrightScreenshotter;
 impl Screenshotter for PlaywrightScreenshotter {
     async fn capture(&self, request: &ScreenshotRequest<'_>) -> Result<Screenshots, String> {
         std::fs::create_dir_all(request.tmp_dir).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(request.screenshot_dir).map_err(|error| error.to_string())?;
         // The driver lives in a root-owned directory outside the agent-writable
-        // /work/tmp; only its PNG outputs use tmp.
+        // /work/tmp; only its PNG outputs use the dedicated screenshot dir.
         let script = prepare_screenshot_driver(request.work_root)?;
-        let desktop = request.tmp_dir.join("preview-desktop.png");
-        let mobile = request.tmp_dir.join("preview-mobile.png");
+        let desktop = request.screenshot_dir.join("preview-desktop.png");
+        let mobile = request.screenshot_dir.join("preview-mobile.png");
         for path in [&desktop, &mobile] {
             remove_stale_screenshot(path)?;
         }
@@ -554,6 +560,7 @@ pub async fn package_preview(
             out_dir: context.out_dir,
             tmp_dir: context.tmp_dir,
             capture_dir: context.capture_dir,
+            screenshot_dir: context.screenshot_dir,
             home_dir: context.home_dir,
             run_as_uid: context.run_as_uid,
             run_as_gid: context.run_as_gid,
@@ -989,6 +996,7 @@ mod tests {
             preview_dir: preview,
             tmp_dir: leaked(root.join("tmp")),
             capture_dir: leaked(root.join("capture")),
+            screenshot_dir: leaked(root.join("screenshots")),
             home_dir: leaked(root.join(".home")),
             export_run_id: "website_2026-12-01T12-00-00-000Z",
             provider_id: "openai",
@@ -1366,6 +1374,7 @@ writeFileSync("out/index.html", "<!doctype html><html><body><main style=\"height
                 preview_dir: &dir.path().join("preview"),
                 tmp_dir: &dir.path().join("tmp"),
                 capture_dir: &dir.path().join("capture"),
+                screenshot_dir: &dir.path().join("screenshots"),
                 home_dir: &dir.path().join(".home"),
                 export_run_id: "website_2026-12-01T12-00-00-000Z",
                 provider_id: "mock",

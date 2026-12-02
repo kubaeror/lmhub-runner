@@ -205,6 +205,7 @@ async fn run_worker_inner(
     ensure_contained(&work_root, &layout.home_dir)?;
     ensure_contained(&work_root, &layout.tmp_dir)?;
     ensure_contained(&work_root, &layout.capture_dir)?;
+    ensure_contained(&work_root, &layout.screenshot_dir)?;
     ensure_contained(&work_root, &layout.store_dir)?;
     ensure_contained(&work_root, &layout.export_root)?;
 
@@ -333,6 +334,7 @@ async fn run_worker_inner(
             preview_dir: &preview_dir,
             tmp_dir: &layout.tmp_dir,
             capture_dir: &layout.capture_dir,
+            screenshot_dir: &layout.screenshot_dir,
             home_dir: &layout.home_dir,
             export_run_id: &spec.export_run_id,
             provider_id: &spec.provider_id,
@@ -557,6 +559,7 @@ struct WorkerLayout {
     home_dir: PathBuf,
     tmp_dir: PathBuf,
     capture_dir: PathBuf,
+    screenshot_dir: PathBuf,
     store_dir: PathBuf,
     export_root: PathBuf,
 }
@@ -581,6 +584,12 @@ fn prepare_layout(work_root: &Path) -> Result<WorkerLayout, WorkerError> {
     create_dir(&workspace)?;
     let home_dir = work_root.join(".home");
     let tmp_dir = work_root.join("tmp");
+    // Screenshot PNGs are written by the agent UID but read/removed by the
+    // root worker, which cannot traverse the agent-owned 0700 TMPDIR without
+    // DAC_OVERRIDE. This directory is root-owned 0777: agent-writable and
+    // root-readable, while captures/artifacts stay private 0700.
+    let screenshot_dir = work_root.join("screenshots");
+    create_dir(&screenshot_dir)?;
     create_dir(&home_dir)?;
     create_dir(&tmp_dir)?;
     // The image/volume seeds this shared store ahead of time (Task 2.3);
@@ -596,6 +605,7 @@ fn prepare_layout(work_root: &Path) -> Result<WorkerLayout, WorkerError> {
         // files/dirs are 0666/0777 and the agent can edit them. The container
         // and the 0700 artifacts directory remain the security boundary.
         let _ = std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o777));
+        let _ = std::fs::set_permissions(&screenshot_dir, std::fs::Permissions::from_mode(0o777));
         for dir in [&home_dir, &tmp_dir] {
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
@@ -609,6 +619,7 @@ fn prepare_layout(work_root: &Path) -> Result<WorkerLayout, WorkerError> {
         home_dir,
         tmp_dir,
         capture_dir,
+        screenshot_dir,
         store_dir,
         export_root,
     })
@@ -1632,6 +1643,11 @@ mod tests {
             mode(&layout.workspace),
             0o777,
             "root file tools and the agent both write the workspace without DAC_OVERRIDE"
+        );
+        assert_eq!(
+            mode(&layout.screenshot_dir),
+            0o777,
+            "the agent writes PNGs that the root worker must read/remove"
         );
         for path in [
             &layout.home_dir,
