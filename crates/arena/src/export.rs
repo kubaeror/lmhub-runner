@@ -29,7 +29,9 @@
 
 use crate::metrics::{map_result, MetricsError, ResultContext};
 use crate::secrets::{scan_source_tar, scan_text_artifact, SecretScanError};
-use crate::types::{ResultV2, RunSpecFile};
+use crate::types::{
+    PreviewManifest, ResultV2, RunSpecFile, PREVIEW_SCHEMA_VERSION, RESULT_SCHEMA_VERSION,
+};
 use lmhub_agent::RunOutcome;
 use lmhub_core::stats::StatisticsDocument;
 use lmhub_core::{now_ts, ModelInfo, Role, RunEvent};
@@ -169,6 +171,256 @@ pub struct ExportReport {
     pub result: ResultV2,
 }
 
+/// An export tree read back from disk without re-running the worker.
+#[derive(Debug, Clone)]
+pub struct LoadedExport {
+    pub report: ExportReport,
+    /// `None` when `preview.json` is absent: the preview is unavailable, not
+    /// fabricated. A present marker must be a valid document with a matching
+    /// run id and an existing `preview.tar.gz`.
+    pub preview_manifest: Option<PreviewManifest>,
+}
+
+/// Maximum size of a single JSON document read back from a worker export.
+///
+/// Artifact documents are small (the source archive is separate); the cap keeps
+/// a corrupt/malicious downloaded file from being read into memory unbounded.
+pub const MAX_LOADED_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
+impl ExportReport {
+    /// Read an already-downloaded worker export and validate its documents.
+    ///
+    /// This is the document-only form; [`LoadedExport::load_from_dir`] also
+    /// returns the optional preview manifest in one pass.
+    pub fn load_from_dir(
+        private_dir: &Path,
+        public_dir: &Path,
+        preview_dir: &Path,
+    ) -> Result<ExportReport, ExportError> {
+        Ok(LoadedExport::load_from_dir(private_dir, public_dir, preview_dir)?.report)
+    }
+}
+
+impl LoadedExport {
+    /// Read an already-downloaded worker export and validate its documents.
+    ///
+    /// The dispatcher uses this after Docker has copied the export tree to the
+    /// backend. It never runs the worker again and never fills a missing
+    /// `artifact-manifest.json`/`result.json` with a synthesized document: a
+    /// missing, unsafe or corrupt file fails closed.
+    pub fn load_from_dir(
+        private_dir: &Path,
+        public_dir: &Path,
+        preview_dir: &Path,
+    ) -> Result<LoadedExport, ExportError> {
+        let manifest: ArtifactManifest = read_export_json(
+            &private_dir.join("artifact-manifest.json"),
+            "artifact manifest",
+        )?;
+        let result: ResultV2 = read_export_json(&public_dir.join("result.json"), "result")?;
+
+        if result.schema_version != RESULT_SCHEMA_VERSION {
+            return Err(ExportError::InvalidDocument {
+                document: "result",
+                detail: format!(
+                    "unsupported schemaVersion {} (expected {RESULT_SCHEMA_VERSION})",
+                    result.schema_version
+                ),
+            });
+        }
+        if result.run_id.is_empty() {
+            return Err(ExportError::InvalidDocument {
+                document: "result",
+                detail: "runId is empty".into(),
+            });
+        }
+        if crate::types::scenario_ts_from_run_id(&result.run_id).is_none() {
+            return Err(ExportError::InvalidDocument {
+                document: "result",
+                detail: format!("runId {:?} is not <scenario>_<timestamp>", result.run_id),
+            });
+        }
+        if manifest.run_id != result.run_id {
+            return Err(ExportError::InvalidDocument {
+                document: "artifact manifest",
+                detail: format!(
+                    "runId {:?} does not match result runId {:?}",
+                    manifest.run_id, result.run_id
+                ),
+            });
+        }
+        if manifest.model != result.model_id {
+            return Err(ExportError::InvalidDocument {
+                document: "artifact manifest",
+                detail: format!(
+                    "model {:?} does not match result modelId {:?}",
+                    manifest.model, result.model_id
+                ),
+            });
+        }
+        for entry in &manifest.entries {
+            validate_manifest_entry(entry)?;
+        }
+
+        let preview_manifest = load_preview_manifest(preview_dir, &result.run_id)?;
+        Ok(LoadedExport {
+            report: ExportReport {
+                private_dir: private_dir.to_path_buf(),
+                public_dir: public_dir.to_path_buf(),
+                preview_dir: preview_dir.to_path_buf(),
+                manifest,
+                result,
+            },
+            preview_manifest,
+        })
+    }
+}
+
+/// Read `preview/preview.json` when present.
+///
+/// The marker is written last by the worker, so its presence means the tar and
+/// screenshots should already be durable. We still check that the tar exists;
+/// upload-time validation re-checks entries, size and secrets.
+fn load_preview_manifest(
+    preview_dir: &Path,
+    result_run_id: &str,
+) -> Result<Option<PreviewManifest>, ExportError> {
+    let marker = preview_dir.join("preview.json");
+    if !path_exists_nofollow(&marker)? {
+        return Ok(None);
+    }
+    let manifest: PreviewManifest = read_export_json(&marker, "preview manifest")?;
+    if manifest.schema_version != PREVIEW_SCHEMA_VERSION {
+        return Err(ExportError::InvalidDocument {
+            document: "preview manifest",
+            detail: format!(
+                "unsupported schemaVersion {} (expected {PREVIEW_SCHEMA_VERSION})",
+                manifest.schema_version
+            ),
+        });
+    }
+    if manifest.run_id != result_run_id {
+        return Err(ExportError::InvalidDocument {
+            document: "preview manifest",
+            detail: format!(
+                "runId {:?} does not match result runId {:?}",
+                manifest.run_id, result_run_id
+            ),
+        });
+    }
+    let tar_path = preview_dir.join("preview.tar.gz");
+    let metadata = std::fs::symlink_metadata(&tar_path).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            ExportError::MissingArtifact(tar_path.display().to_string())
+        } else {
+            ExportError::Io {
+                path: tar_path.clone(),
+                source,
+            }
+        }
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(ExportError::UnsafeExportPath(
+            tar_path.display().to_string(),
+        ));
+    }
+    if manifest.size_bytes != 0 && metadata.len() != manifest.size_bytes {
+        return Err(ExportError::InvalidDocument {
+            document: "preview manifest",
+            detail: format!(
+                "sizeBytes {} does not match preview.tar.gz size {}",
+                manifest.size_bytes,
+                metadata.len()
+            ),
+        });
+    }
+    Ok(Some(manifest))
+}
+
+fn validate_manifest_entry(entry: &ManifestEntry) -> Result<(), ExportError> {
+    let path = Path::new(&entry.path);
+    let mut parts = 0usize;
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => {
+                let part = part
+                    .to_str()
+                    .ok_or_else(|| ExportError::UnsafeExportPath(entry.path.clone()))?;
+                if part.is_empty() || part.chars().any(char::is_control) || part.contains('\\') {
+                    return Err(ExportError::UnsafeExportPath(entry.path.clone()));
+                }
+                parts += 1;
+            }
+            Component::CurDir => {}
+            _ => return Err(ExportError::UnsafeExportPath(entry.path.clone())),
+        }
+    }
+    if parts == 0 {
+        return Err(ExportError::UnsafeExportPath(entry.path.clone()));
+    }
+    if entry.sha256.len() != 64 || !entry.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ExportError::InvalidDocument {
+            document: "artifact manifest",
+            detail: format!("entry {:?} has an invalid sha256", entry.path),
+        });
+    }
+    Ok(())
+}
+
+fn path_exists_nofollow(path: &Path) -> Result<bool, ExportError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(ExportError::UnsafeExportPath(path.display().to_string()));
+            }
+            Ok(true)
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(ExportError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn read_export_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    document: &'static str,
+) -> Result<T, ExportError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            ExportError::MissingArtifact(path.display().to_string())
+        } else {
+            ExportError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
+        }
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(ExportError::UnsafeExportPath(path.display().to_string()));
+    }
+    let file = std::fs::File::open(path).map_err(|source| ExportError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LOADED_JSON_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| ExportError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_LOADED_JSON_BYTES {
+        return Err(ExportError::InvalidDocument {
+            document,
+            detail: format!("document exceeds {MAX_LOADED_JSON_BYTES} bytes"),
+        });
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|error| ExportError::Json(format!("{document}: {error}")))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
     #[error(
@@ -183,6 +435,13 @@ pub enum ExportError {
     SecretDetected(String),
     #[error("missing agent artifact {0}")]
     MissingArtifact(String),
+    #[error("unsafe export path {0:?}")]
+    UnsafeExportPath(String),
+    #[error("invalid {document}: {detail}")]
+    InvalidDocument {
+        document: &'static str,
+        detail: String,
+    },
     #[error("invalid statistics.json: {0}")]
     InvalidStatistics(String),
     #[error("invalid events.jsonl: {0}")]
@@ -1671,6 +1930,109 @@ mod tests {
         for bad in ["../x", "/abs", "a/\u{0007}b"] {
             assert!(render_safe_relative(Path::new(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn loaded_export_round_trips_and_fails_closed() {
+        use crate::types::{PreviewBuild, PreviewManifest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private");
+        let public = dir.path().join("public");
+        let preview = dir.path().join("preview");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::create_dir_all(&public).unwrap();
+        std::fs::create_dir_all(&preview).unwrap();
+
+        let result_text = include_str!("../tests/fixtures/result.json");
+        let result: ResultV2 = serde_json::from_str(result_text).unwrap();
+        std::fs::write(public.join("result.json"), result_text).unwrap();
+        let manifest = ArtifactManifest {
+            run_id: result.run_id.clone(),
+            model: result.model_id.clone(),
+            generated_at: "2026-12-01T12:06:00.000Z".into(),
+            entries: vec![ManifestEntry {
+                path: "app/page.tsx".into(),
+                size: 3,
+                sha256: "a".repeat(64),
+                produced_by_tool: Some("write_file".into()),
+            }],
+        };
+        std::fs::write(
+            private.join("artifact-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = LoadedExport::load_from_dir(&private, &public, &preview).unwrap();
+        assert_eq!(loaded.report.manifest, manifest);
+        assert_eq!(loaded.report.result.run_id, result.run_id);
+        assert!(loaded.preview_manifest.is_none());
+
+        let tar = preview.join("preview.tar.gz");
+        std::fs::write(&tar, b"compressed-preview").unwrap();
+        let preview_manifest = PreviewManifest {
+            schema_version: PREVIEW_SCHEMA_VERSION,
+            run_id: result.run_id.clone(),
+            model: "openai/gpt-5.5".into(),
+            task: "website".into(),
+            static_export: true,
+            entry: "index.html".into(),
+            routes: vec!["/".into()],
+            built_at: "2026-12-01T12:05:00.000Z".into(),
+            build: PreviewBuild {
+                status: crate::types::BuildStatus::Success,
+                exit_code: Some(0),
+                build_ms: 1,
+            },
+            source_sha256: "b".repeat(64),
+            preview_sha256: "c".repeat(64),
+            size_bytes: std::fs::metadata(&tar).unwrap().len(),
+        };
+        std::fs::write(
+            preview.join("preview.json"),
+            serde_json::to_vec(&preview_manifest).unwrap(),
+        )
+        .unwrap();
+        let loaded = LoadedExport::load_from_dir(&private, &public, &preview).unwrap();
+        assert_eq!(loaded.preview_manifest, Some(preview_manifest));
+
+        // Missing manifest and corrupt documents fail rather than inventing one.
+        std::fs::remove_file(private.join("artifact-manifest.json")).unwrap();
+        assert!(matches!(
+            LoadedExport::load_from_dir(&private, &public, &preview),
+            Err(ExportError::MissingArtifact(_))
+        ));
+        std::fs::write(private.join("artifact-manifest.json"), b"{not json").unwrap();
+        assert!(matches!(
+            LoadedExport::load_from_dir(&private, &public, &preview),
+            Err(ExportError::Json(_))
+        ));
+
+        // Unsafe manifest paths are rejected.
+        let mut unsafe_manifest = manifest.clone();
+        unsafe_manifest.entries[0].path = "../escape.ts".into();
+        std::fs::write(
+            private.join("artifact-manifest.json"),
+            serde_json::to_vec(&unsafe_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            LoadedExport::load_from_dir(&private, &public, &preview),
+            Err(ExportError::UnsafeExportPath(_))
+        ));
+
+        // A preview marker without a tar fails closed.
+        std::fs::write(
+            private.join("artifact-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(&tar).unwrap();
+        assert!(matches!(
+            LoadedExport::load_from_dir(&private, &public, &preview),
+            Err(ExportError::MissingArtifact(_))
+        ));
     }
 
     #[test]
