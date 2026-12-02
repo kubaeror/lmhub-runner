@@ -76,6 +76,11 @@ RUN mkdir -p /work/workspace /work/screenshots /work/artifacts /work/.home /work
 # build-sized 4-8 GiB limit. The screenshot command leaves RLIMIT_AS unlimited
 # (FSIZE 512 MiB, NOFILE 4096); the container memory cgroup (`--memory 4g` in
 # docker.rs / the smoke script) is the real memory bound.
+#
+# The fixed `pnpm build` uses an 8 GiB RLIMIT_AS: Next.js/Turbopack's Rust SWC
+# workers intermittently abort with a Rust allocation failure under 4 GiB even
+# though the cgroup did not OOM-kill. Install stays at 4 GiB and agent tools at
+# 2 GiB; the cgroup remains the real memory bound for every phase.
 
 # Seed the shared store and the agent-visible pnpm metadata cache with every
 # exact task pin. This is the only step that needs the network; the worker

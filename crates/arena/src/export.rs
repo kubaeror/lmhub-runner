@@ -65,6 +65,19 @@ const EXCLUDED_DIRS: &[&str] = &[
     ".tmp",
 ];
 
+/// Linux core dumps (`core`, `core.<pid>`) are crash debris, not source.
+///
+/// A build abort under `RLIMIT_AS` can leave a multi-hundred-MiB core file in
+/// the workspace; archiving it makes a failed build lose its terminal
+/// artifacts to `source_too_large`. Only the numeric-pid form is skipped so a
+/// legitimate `core.ts`/`core.md` file is still exported.
+fn is_core_dump_name(name: &str) -> bool {
+    name == "core"
+        || name
+            .strip_prefix("core.")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+}
+
 /// One source file recorded in `artifact-manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -891,6 +904,10 @@ fn collect_source_files(workspace: &Path) -> Result<Vec<PlannedSourceFile>, Expo
             }
             if !file_type.is_file() {
                 // Sockets, FIFOs and device nodes are not source.
+                continue;
+            }
+            if is_core_dump_name(&name) {
+                tracing::warn!(path = %entry.path().display(), "skipping core dump in source archive");
                 continue;
             }
             if name.starts_with(".env") || EXCLUDED_DIRS.contains(&name.as_str()) {
@@ -1763,13 +1780,18 @@ mod tests {
         std::fs::write(ws.join(".env.d/secret"), "x").unwrap();
         std::fs::write(ws.join(".env"), "SECRET=1").unwrap();
         std::fs::write(ws.join(".env.local"), "SECRET=2").unwrap();
+        // Crash debris from a failed build is never source; a normal
+        // `core.ts` file still is.
+        std::fs::write(ws.join("core"), vec![0u8; 32]).unwrap();
+        std::fs::write(ws.join("core.1234"), vec![0u8; 32]).unwrap();
+        std::fs::write(ws.join("core.ts"), "export const core = 1;").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(ws.join("src/main.ts"), ws.join("link.ts")).unwrap();
 
         let dest = dir.path().join("source.tar.gz");
         let archive = write_source_archive(&ws, &dest, DEFAULT_SOURCE_MAX_BYTES).unwrap();
         let paths: Vec<&str> = archive.entries.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(paths, ["package.json", "src/main.ts"]);
+        assert_eq!(paths, ["core.ts", "package.json", "src/main.ts"]);
         let mut sorted: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
         sorted.sort();
         assert_eq!(sorted, paths);

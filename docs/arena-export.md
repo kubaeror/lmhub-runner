@@ -25,6 +25,15 @@ Chromium crash from a non-static build, the worker writes
 `PreviewArtifacts.error` is set. It lives beside the other private logs, is
 secret-scanned, and is never copied into `public/`.
 
+## Source archive crash debris
+
+`source.tar.gz` excludes dependency/build trees (`node_modules`, `.next`,
+`out`, ...), env files and symlinks. It also skips Linux core dumps named
+`core` or `core.<pid>`: a build abort can leave a multi-hundred-MiB core file
+in the workspace, and archiving it would fail the export with
+`source_too_large` and lose the terminal artifacts. Other names such as
+`core.ts` remain normal source.
+
 ## Unknown pricing
 
 `costUsd` is `null` when pricing is unknown. It is never fabricated as `0`.

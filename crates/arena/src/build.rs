@@ -266,13 +266,27 @@ pub struct SandboxBuildRunner;
 #[async_trait]
 impl BuildRunner for SandboxBuildRunner {
     async fn install(&self, ctx: &BuildContext) -> Result<BuildCommandResult, BuildError> {
-        self.run(ctx, ctx.install_argv(), "install", "arena-install")
-            .await
+        self.run(
+            ctx,
+            ctx.install_argv(),
+            "install",
+            "arena-install",
+            lmhub_sandbox::proc::CommandLimits::worker(),
+        )
+        .await
     }
 
     async fn build(&self, ctx: &BuildContext) -> Result<BuildCommandResult, BuildError> {
-        self.run(ctx, ctx.build_argv(), "build", "arena-build")
-            .await
+        self.run(
+            ctx,
+            ctx.build_argv(),
+            "build",
+            "arena-build",
+            // Next.js/Turbopack needs more virtual address space than the
+            // install; the 4 GiB container cgroup still bounds real memory.
+            lmhub_sandbox::proc::CommandLimits::build(),
+        )
+        .await
     }
 }
 
@@ -283,6 +297,7 @@ impl SandboxBuildRunner {
         argv: Vec<String>,
         stage: &'static str,
         out_id: &str,
+        limits: lmhub_sandbox::proc::CommandLimits,
     ) -> Result<BuildCommandResult, BuildError> {
         let extra_env = build_env();
         let execute = lmhub_sandbox::proc::run_fixed_command(
@@ -298,7 +313,7 @@ impl SandboxBuildRunner {
             ctx.run_as_uid,
             ctx.run_as_gid,
             &extra_env,
-            lmhub_sandbox::proc::CommandLimits::worker(),
+            limits,
         );
         tokio::pin!(execute);
         let outcome = tokio::select! {

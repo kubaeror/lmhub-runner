@@ -33,9 +33,9 @@ pub struct CommandOutcome {
 /// Resource limits installed in the child before exec.
 ///
 /// Agent tool commands keep the historical 2 GiB / 64 MiB / 1024 limits; the
-/// worker's fixed build commands opt into [`CommandLimits::worker`]
-/// (4 GiB / 512 MiB / 4096) so Next.js is not starved by limits meant for
-/// model-issued commands.
+/// worker's fixed commands opt into [`CommandLimits::worker`] (install) and
+/// [`CommandLimits::build`] (Next.js) so they are not starved by limits meant
+/// for model-issued commands.
 ///
 /// Screenshots use [`CommandLimits::screenshot`]: Chromium reserves a very
 /// large *virtual* address space (several GiB of mappings before it starts),
@@ -52,10 +52,31 @@ pub struct CommandLimits {
 }
 
 impl CommandLimits {
-    /// Limits for fixed worker build commands.
+    /// Limits for the fixed offline `pnpm install` command.
+    ///
+    /// Install is a small metadata/hardlink pass and fits in the historical
+    /// 4 GiB address-space guard. The container's 4 GiB memory cgroup remains
+    /// the real memory bound; [`Self::build`] uses a larger guard because
+    /// Next.js/Turbopack does not fit here.
     pub const fn worker() -> Self {
         Self {
             address_space_bytes: 4 * 1024 * 1024 * 1024,
+            file_size_bytes: 512 * 1024 * 1024,
+            open_files: 4096,
+        }
+    }
+
+    /// Limits for the fixed `pnpm build` command.
+    ///
+    /// `next build` intermittently aborts with a Rust `memory allocation
+    /// failed` under a 4 GiB `RLIMIT_AS` even when the cgroup did not
+    /// OOM-kill anything (Turbopack's Rust SWC workers reserve large
+    /// mappings). 8 GiB keeps the finite guard while making the trusted
+    /// offline build deterministic; the 4 GiB memory cgroup remains the real
+    /// memory bound.
+    pub const fn build() -> Self {
+        Self {
+            address_space_bytes: 8 * 1024 * 1024 * 1024,
             file_size_bytes: 512 * 1024 * 1024,
             open_files: 4096,
         }
@@ -1129,6 +1150,18 @@ mod tests {
             limits,
             CommandLimits::worker(),
             "the build limits must not be reused for Chromium"
+        );
+    }
+
+    #[test]
+    fn build_limits_keep_a_finite_address_space_above_chromium_and_turbopack() {
+        let build = CommandLimits::build();
+        assert_eq!(build.address_space_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(build.file_size_bytes, 512 * 1024 * 1024);
+        assert_eq!(build.open_files, 4096);
+        assert!(
+            build.address_space_bytes > CommandLimits::worker().address_space_bytes,
+            "Next.js/Turbopack aborts under the install 4 GiB RLIMIT_AS"
         );
     }
 

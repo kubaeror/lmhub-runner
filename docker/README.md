@@ -90,6 +90,16 @@ explicit `--no-frozen-lockfile` is required. The metadata cache is as
 important as the content-addressable store: without it pnpm fails offline with
 `ERR_PNPM_NO_OFFLINE_META`.
 
+Install runs under the worker's 4 GiB `RLIMIT_AS`. The fixed `pnpm build`
+command uses an 8 GiB address-space guard: Next.js 16/Turbopack's Rust SWC
+workers intermittently abort with a Rust `memory allocation failed` under a
+4 GiB `RLIMIT_AS` even when the 4 GiB memory cgroup did not OOM-kill anything
+(`OOMKilled=false`). The cgroup remains the real memory bound; the larger
+address-space guard only prevents a runaway mapping. A build that still aborts
+may leave a `core`/`core.<pid>` file; those are crash debris and are excluded
+from `source.tar.gz` (a legitimate `core.ts` is not). Agent tool commands keep
+their original 2 GiB limits.
+
 The final stage declares `ENTRYPOINT ["lmhub-runner"]` and
 `CMD ["arena", "worker", "--spec", "/work/spec.json"]`. Compose overrides the
 command for the `serve` role; a worker container must never fall through to
