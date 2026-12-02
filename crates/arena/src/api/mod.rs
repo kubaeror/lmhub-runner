@@ -174,6 +174,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/arenas/{id}/retry", post(routes::retry_arena))
         .route("/api/arenas/{id}/events", get(routes::arena_events))
         .route("/api/runs/{id}", get(routes::get_run))
+        .route("/api/runs/{id}/manifest", get(routes::run_manifest))
+        .route("/api/runs/{id}/log", get(routes::run_log))
         .route("/api/runs/{id}/source", get(routes::run_source))
         .route("/api/runs/{id}/file", get(routes::run_file))
         // Admin extension used by `arena reindex`; there is no CLI/S3 access.
@@ -395,6 +397,13 @@ impl ApiError {
 
     pub fn budget_exceeded(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, "budget_exceeded", message)
+    }
+
+    /// A private artifact exceeded its endpoint's fixed read cap. The caller
+    /// gets a distinct status (`413`) and code so the SPA can explain that the
+    /// object is too large rather than treating it as malformed.
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", message)
     }
 
     pub fn s3_unavailable(detail: impl Into<String>) -> Self {

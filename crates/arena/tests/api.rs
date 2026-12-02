@@ -16,6 +16,7 @@ use lmhub_arena::api::health::{DiskUsage, FixedDiskHealth};
 use lmhub_arena::api::repo::{ApiRepository, MemoryRepository};
 use lmhub_arena::api::{router, ApiState, ArenaCanceller};
 use lmhub_arena::config::{ArenaConfig, SecretString};
+use lmhub_arena::export::{ArtifactManifest, ManifestEntry, DEFAULT_LOG_MAX_BYTES};
 use lmhub_arena::publish::NoopIndexLock;
 use lmhub_arena::s3::{ArenaStore, ArenaStores, MemoryStore, StoreError};
 use lmhub_arena::types::{
@@ -890,10 +891,20 @@ async fn run_detail_reads_the_public_result_and_never_exposes_private_paths() {
     assert_eq!(body["arenaId"], ARENA_ID);
     assert_eq!(body["eventsUrl"], format!("/api/arenas/{ARENA_ID}/events"));
     assert_eq!(body["sourceUrl"], format!("/api/runs/{RUN_ID}/source"));
+    assert_eq!(body["manifestUrl"], format!("/api/runs/{RUN_ID}/manifest"));
+    assert_eq!(
+        body["buildLogUrl"],
+        format!("/api/runs/{RUN_ID}/log?name=build")
+    );
+    assert_eq!(
+        body["installLogUrl"],
+        format!("/api/runs/{RUN_ID}/log?name=install")
+    );
     assert!(body["result"].is_object());
     let text = String::from_utf8_lossy(&bytes);
     assert!(!text.contains("lmhub-arena-private"), "{text}");
     assert!(!text.contains("source.tar.gz"), "{text}");
+    assert!(!text.contains("artifact-manifest.json"), "{text}");
     assert!(!text.contains("/work/"), "{text}");
     assert_eq!(body["result"]["errors"][0], "tool failed: [private]foo");
 
@@ -919,6 +930,236 @@ async fn run_detail_reads_the_public_result_and_never_exposes_private_paths() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(json(&bytes)["result"].is_null());
+}
+
+#[tokio::test]
+async fn manifest_endpoint_serves_the_private_document_and_rejects_bad_objects() {
+    let env = TestEnv::new();
+    let run = sample_run(RUN_ID, ARENA_ID, RunStatus::Finished);
+    env.repo
+        .seed(sample_arena(ARENA_ID, ArenaStatus::Finished), vec![run]);
+    let manifest_key = format!("arena/{EXPORT_ID}/openai/gpt-5.5/artifact-manifest.json");
+    let manifest = ArtifactManifest {
+        run_id: EXPORT_ID.into(),
+        model: "gpt-5.5".into(),
+        generated_at: "2026-12-01T12:00:00.000Z".into(),
+        entries: vec![ManifestEntry {
+            path: "src/main.tsx".into(),
+            size: 42,
+            sha256: "b".repeat(64),
+            produced_by_tool: Some("write_file".into()),
+        }],
+    };
+    env.state
+        .stores
+        .private
+        .put(
+            &manifest_key,
+            serde_json::to_vec(&manifest).unwrap(),
+            Some("application/json"),
+        )
+        .await
+        .unwrap();
+
+    let uri = format!("/api/runs/{RUN_ID}/manifest");
+    let (status, headers, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    let body = json(&bytes);
+    assert_eq!(body["runId"], EXPORT_ID);
+    assert_eq!(body["model"], "gpt-5.5");
+    assert_eq!(body["entries"][0]["path"], "src/main.tsx");
+    assert_eq!(body["entries"][0]["size"], 42);
+    assert_eq!(body["entries"][0]["producedByTool"], "write_file");
+    let text = String::from_utf8_lossy(&bytes);
+    for leak in ["lmhub-arena-private", "arena/", "artifact-manifest.json"] {
+        assert!(!text.contains(leak), "{leak} leaked: {text}");
+    }
+
+    // Auth is enforced before the private object is touched.
+    let (status, _, bytes) = call(&env, request(Method::GET, &uri, None, None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(json(&bytes)["error"]["code"], "unauthorized");
+
+    // Invalid documents are a client error, not a 500 or a partial body.
+    env.state
+        .stores
+        .private
+        .put(&manifest_key, b"{not json".to_vec(), None)
+        .await
+        .unwrap();
+    let (status, _, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(json(&bytes)["error"]["code"], "invalid_request");
+    assert!(!String::from_utf8_lossy(&bytes).contains("arena/"));
+
+    // The 2 MiB read cap is checked before parsing.
+    env.state
+        .stores
+        .private
+        .put(&manifest_key, vec![b'{'; 2 * 1024 * 1024 + 1], None)
+        .await
+        .unwrap();
+    let (status, _, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(json(&bytes)["error"]["code"], "payload_too_large");
+    assert!(!String::from_utf8_lossy(&bytes).contains("arena/"));
+
+    // Missing object and missing run are both 404 with the standard envelope.
+    env.state
+        .stores
+        .private
+        .delete(&manifest_key)
+        .await
+        .unwrap();
+    let (status, _, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json(&bytes)["error"]["code"], "not_found");
+
+    let (status, _, bytes) = call(
+        &env,
+        request(
+            Method::GET,
+            "/api/runs/00000000-0000-4000-8000-000000000000/manifest",
+            Some(TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json(&bytes)["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn log_endpoint_serves_only_allowlisted_private_logs_and_enforces_caps() {
+    let env = TestEnv::new();
+    let run = sample_run(RUN_ID, ARENA_ID, RunStatus::Finished);
+    env.repo
+        .seed(sample_arena(ARENA_ID, ArenaStatus::Finished), vec![run]);
+    let base = format!("arena/{EXPORT_ID}/openai/gpt-5.5");
+    let build_key = format!("{base}/build.log");
+    let install_key = format!("{base}/install.log");
+    env.state
+        .stores
+        .private
+        .put(&build_key, b"build ok\n".to_vec(), Some("text/plain"))
+        .await
+        .unwrap();
+    env.state
+        .stores
+        .private
+        .put(&install_key, b"install ok\n".to_vec(), Some("text/plain"))
+        .await
+        .unwrap();
+
+    for (name, expected) in [("build", "build ok\n"), ("install", "install ok\n")] {
+        let uri = format!("/api/runs/{RUN_ID}/log?name={name}");
+        let (status, headers, bytes) =
+            call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
+        assert_eq!(status, StatusCode::OK, "{name}");
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).unwrap(),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(std::str::from_utf8(&bytes).unwrap(), expected);
+        assert!(!String::from_utf8_lossy(&bytes).contains("arena/"));
+    }
+
+    // Only the two exact names are accepted; caller input never becomes a path.
+    for name in [
+        "..%2Fetc%2Fpasswd",
+        "%2E%2E%2Fsecret",
+        "events",
+        "build.log",
+        "build%2Elog",
+        "",
+    ] {
+        let uri = format!("/api/runs/{RUN_ID}/log?name={name}");
+        let (status, _, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name:?}");
+        assert_eq!(json(&bytes)["error"]["code"], "invalid_request");
+    }
+
+    let (status, _, bytes) = call(
+        &env,
+        request(
+            Method::GET,
+            &format!("/api/runs/{RUN_ID}/log"),
+            Some(TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(json(&bytes)["error"]["code"], "invalid_request");
+
+    let (status, _, bytes) = call(
+        &env,
+        request(
+            Method::GET,
+            &format!("/api/runs/{RUN_ID}/log?name=build"),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(json(&bytes)["error"]["code"], "unauthorized");
+
+    // A run that exists but has no private log object is a 404.
+    let mut absent = sample_run(
+        "6f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+        ARENA_ID,
+        RunStatus::Finished,
+    );
+    absent.export_run_id = "website_2026-12-04T12-00-00-000Z".into();
+    env.repo.seed(
+        sample_arena(ARENA_ID, ArenaStatus::Finished),
+        vec![absent.clone()],
+    );
+    let (status, _, bytes) = call(
+        &env,
+        request(
+            Method::GET,
+            &format!("/api/runs/{}/log?name=build", absent.id),
+            Some(TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json(&bytes)["error"]["code"], "not_found");
+    assert!(!String::from_utf8_lossy(&bytes).contains("arena/"));
+
+    // The 5 MiB cap matches the exporter's log cap.
+    env.state
+        .stores
+        .private
+        .put(
+            &build_key,
+            vec![b'x'; DEFAULT_LOG_MAX_BYTES as usize + 1],
+            None,
+        )
+        .await
+        .unwrap();
+    let (status, _, bytes) = call(
+        &env,
+        request(
+            Method::GET,
+            &format!("/api/runs/{RUN_ID}/log?name=build"),
+            Some(TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(json(&bytes)["error"]["code"], "payload_too_large");
+    assert!(!String::from_utf8_lossy(&bytes).contains("arena/"));
 }
 
 #[tokio::test]
