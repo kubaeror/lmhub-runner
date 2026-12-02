@@ -224,6 +224,7 @@ fn spec(base: &std::path::Path, provider: Arc<dyn Provider>) -> RunSpec {
             run_as_gid: None,
             home_dir: None,
             tmp_dir: None,
+            capture_dir: None,
         },
     }
 }

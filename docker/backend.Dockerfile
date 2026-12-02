@@ -55,10 +55,23 @@ RUN groupadd --gid 1001 agent \
 RUN mkdir -p /work/workspace /work/artifacts /work/.home /work/tmp /work/.pnpm-store \
     && chown agent:agent /work/workspace /work/.home /work/tmp \
     && chown root:root /work/artifacts \
-    && chmod 0755 /work/workspace \
+    && chmod 0777 /work/workspace \
     && chmod 0700 /work/artifacts /work/.home /work/tmp \
     && chmod 0755 /opt/arena /opt/arena/scripts \
     && chmod 0755 /opt/arena/scripts/preview-screenshot.cjs
+
+# Why /work/workspace is 0777: the worker runs as root with only SETUID/SETGID
+# (no DAC_OVERRIDE) and creates model files through its file tools, while the
+# agent commands run as UID 1001 and must edit those same files. The worker
+# sets umask 0000 for the agent phase, so root-created entries are 0666/0777
+# inside this isolated container. Private state stays 0700: /work/artifacts
+# (including the root-owned capture directory) is never agent-writable.
+#
+# Why screenshots do not use RLIMIT_AS: Chromium reserves several GiB of
+# virtual address space before rendering and crashes with SIGTRAP under a
+# build-sized 4-8 GiB limit. The screenshot command leaves RLIMIT_AS unlimited
+# (FSIZE 512 MiB, NOFILE 4096); the container memory cgroup (`--memory 4g` in
+# docker.rs / the smoke script) is the real memory bound.
 
 # Seed the shared store and the agent-visible pnpm metadata cache with every
 # exact task pin. This is the only step that needs the network; the worker

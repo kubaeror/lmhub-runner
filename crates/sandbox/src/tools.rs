@@ -242,6 +242,12 @@ pub struct SandboxConfig {
     pub home_dir: Option<PathBuf>,
     /// Absolute TMPDIR for command children. `None` uses `<workspace>/.tmp`.
     pub tmp_dir: Option<PathBuf>,
+    /// Absolute directory for stdout/stderr capture files. `None` uses
+    /// [`Self::tmp_dir`] (the historical behavior for local runs/tests). The
+    /// worker passes a root-owned 0700 directory outside the agent-owned
+    /// TMPDIR so root can create captures without `DAC_OVERRIDE` while the
+    /// child still gets its own writable `TMPDIR`.
+    pub capture_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -300,8 +306,9 @@ fn absolute_config_dir(path: &Path, field: &'static str) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-/// One retained command capture. Capture files live in the run's `.tmp`
-/// directory, so they die with the run — retention is just bookkeeping.
+/// One retained command capture. Capture files live in the run's capture
+/// directory (the `.tmp` directory unless the worker supplies a separate
+/// root-owned one), so they die with the run — retention is just bookkeeping.
 #[derive(Debug, Clone)]
 struct CommandCapture {
     id: String,
@@ -316,6 +323,7 @@ pub struct ToolRuntime {
     jail: PathJail,
     home_dir: PathBuf,
     tmp_dir: PathBuf,
+    capture_dir: PathBuf,
     config: SandboxConfig,
     command_outputs: Mutex<std::collections::VecDeque<CommandCapture>>,
 }
@@ -326,6 +334,10 @@ impl ToolRuntime {
     /// so child processes get writable HOME/TMPDIR without touching the real
     /// user home. The worker passes explicit paths outside the workspace so
     /// they can be chowned to the agent user before commands run.
+    ///
+    /// `capture_dir` defaults to `tmp_dir`; the worker supplies a distinct
+    /// root-owned 0700 directory so the worker can create capture files
+    /// without `DAC_OVERRIDE` even though the child's TMPDIR is agent-owned.
     pub fn create(workspace_root: &std::path::Path, config: SandboxConfig) -> Result<Self> {
         let jail = PathJail::create(workspace_root)?;
         let home_dir = match &config.home_dir {
@@ -336,12 +348,18 @@ impl ToolRuntime {
             Some(path) => absolute_config_dir(path, "tmp_dir")?,
             None => jail.root().join(".tmp"),
         };
+        let capture_dir = match &config.capture_dir {
+            Some(path) => absolute_config_dir(path, "capture_dir")?,
+            None => tmp_dir.clone(),
+        };
         std::fs::create_dir_all(&home_dir)?;
         std::fs::create_dir_all(&tmp_dir)?;
+        std::fs::create_dir_all(&capture_dir)?;
         Ok(Self {
             jail,
             home_dir,
             tmp_dir,
+            capture_dir,
             config,
             command_outputs: Mutex::new(std::collections::VecDeque::new()),
         })
@@ -1332,6 +1350,7 @@ impl ToolRuntime {
             self.jail.root(),
             &cwd,
             &self.tmp_dir,
+            &self.capture_dir,
             &self.home_dir,
             Duration::from_secs(timeout_secs),
             &id,
@@ -1616,6 +1635,7 @@ mod tests {
                 run_as_gid: None,
                 home_dir: None,
                 tmp_dir: None,
+                capture_dir: None,
             },
         )
         .unwrap();
@@ -1685,6 +1705,7 @@ mod tests {
                 run_as_gid: None,
                 home_dir: None,
                 tmp_dir: None,
+                capture_dir: None,
             },
         )
         .unwrap();
@@ -1931,6 +1952,7 @@ mod tests {
                 run_as_gid: None,
                 home_dir: None,
                 tmp_dir: None,
+                capture_dir: None,
             },
         )
         .unwrap();
@@ -2073,6 +2095,53 @@ mod tests {
             .await;
         assert!(!out.success);
         assert!(out.summary.contains("not a directory"), "{}", out.summary);
+    }
+
+    #[tokio::test]
+    async fn command_captures_use_the_separate_capture_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp_dir = dir.path().join("tmp");
+        let capture_dir = dir.path().join("capture");
+        let rt = ToolRuntime::create(
+            &dir.path().join("ws"),
+            SandboxConfig {
+                allowed_commands: vec!["node".into()],
+                command_timeout: Duration::from_secs(30),
+                read_file_max_bytes: 1024,
+                write_file_max_bytes: 1_048_576,
+                runtime: crate::runtime::SandboxRuntime::Legacy,
+                allow_legacy_commands: true,
+                walk_max_depth: 12,
+                walk_max_entries: 10_000,
+                run_as_uid: None,
+                run_as_gid: None,
+                home_dir: None,
+                tmp_dir: Some(tmp_dir.clone()),
+                capture_dir: Some(capture_dir.clone()),
+            },
+        )
+        .unwrap();
+        let out = rt
+            .execute("run_command", &json!({"argv": ["node", "--version"]}))
+            .await;
+        assert!(out.success, "{}", out.summary);
+        let captures: Vec<String> = std::fs::read_dir(&capture_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            captures.iter().any(|name| name.ends_with(".out")),
+            "stdout capture missing from the capture dir: {captures:?}"
+        );
+        assert!(
+            captures.iter().any(|name| name.ends_with(".err")),
+            "stderr capture missing from the capture dir: {captures:?}"
+        );
+        assert!(
+            std::fs::read_dir(&tmp_dir).unwrap().next().is_none(),
+            "the child TMPDIR must not receive worker capture files"
+        );
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@
 //! private/build.log
 //! private/install.log
 //! private/dependency-check.json
+//! private/preview-error.txt      (only when preview packaging failed)
 //! public/result.json
 //! public/preview-desktop.png     (only when the preview is available)
 //! public/preview-mobile.png
@@ -47,6 +48,8 @@ pub const DEFAULT_SOURCE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_PREVIEW_MAX_BYTES: u64 = 200 * 1024 * 1024;
 /// Cap for `build.log` / `install.log`.
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// Cap for the private `preview-error.txt` diagnostic.
+pub const PREVIEW_ERROR_MAX_BYTES: u64 = 64 * 1024;
 
 const EXCLUDED_DIRS: &[&str] = &[
     "node_modules",
@@ -1313,6 +1316,19 @@ fn package_export_with_observer(
         conversation_text.as_bytes(),
     )?;
 
+    // Private preview diagnostics: the public result only says
+    // `previewAvailable=false`, so operators need the actual reason. This file
+    // is redacted/capped and lives beside the other private logs; it is never
+    // copied to the public tree.
+    let preview_error_text = request
+        .preview
+        .error
+        .as_deref()
+        .map(|error| preview_error_document(request.preview.status, error));
+    if let Some(text) = &preview_error_text {
+        write_bytes(&private_dir.join("preview-error.txt"), text.as_bytes())?;
+    }
+
     // ---- preview: validated tar first, manifest marker last ---------------
     let preview_target = preview_dir.join("preview.tar.gz");
     let mut preview_ready = request.preview.available();
@@ -1367,6 +1383,9 @@ fn package_export_with_observer(
                 .map_err(|e| ExportError::InvalidEvents(e.to_string()))?,
         )?;
         scan_text_artifact("conversation.json", &conversation_text)?;
+        if let Some(text) = &preview_error_text {
+            scan_text_artifact("preview-error.txt", text)?;
+        }
         Ok(())
     };
     if let Err(error) = scans() {
@@ -1562,6 +1581,17 @@ fn pretty_json<T: Serialize>(value: &T) -> Result<String, ExportError> {
         serde_json::to_string_pretty(value).map_err(|e| ExportError::Json(e.to_string()))?;
     text.push('\n');
     Ok(text)
+}
+
+/// Redacted, size-capped private preview diagnostic.
+///
+/// The error can embed Chromium/Playwright output; registered secrets must be
+/// scrubbed before it reaches disk and the text is capped so a hostile/large
+/// driver error cannot fill the private tree.
+fn preview_error_document(status: crate::types::PreviewStatus, error: &str) -> String {
+    let text = format!("previewStatus: {}\nerror: {}\n", status.as_str(), error);
+    let scrubbed = lmhub_core::redact::scrub(&text);
+    truncate_utf8_bytes(&scrubbed, PREVIEW_ERROR_MAX_BYTES)
 }
 
 fn truncate_utf8_bytes(text: &str, max_bytes: u64) -> String {
@@ -2174,6 +2204,17 @@ mod tests {
         assert!(report.public_dir.join("result.json").is_file());
         assert!(report.result.preview_available);
         assert_eq!(report.result.dependency_check, DependencyCheck::default());
+    }
+
+    #[test]
+    fn preview_error_diagnostic_is_redacted_and_capped() {
+        const SECRET: &str = "preview-error-secret-9f3a";
+        lmhub_core::redact::register_extra(SECRET);
+        let error = format!("{SECRET}\n{}", "x".repeat(PREVIEW_ERROR_MAX_BYTES as usize));
+        let text = preview_error_document(crate::types::PreviewStatus::Failed, &error);
+        assert!(!text.contains(SECRET), "private diagnostic leaked a secret");
+        assert!(text.len() as u64 <= PREVIEW_ERROR_MAX_BYTES);
+        assert!(text.starts_with("previewStatus: failed\nerror: "), "{text}");
     }
 
     fn spec_file() -> RunSpecFile {

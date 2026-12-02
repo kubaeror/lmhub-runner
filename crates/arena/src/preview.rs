@@ -69,6 +69,9 @@ pub struct PreviewContext<'a> {
     pub out_dir: &'a Path,
     pub preview_dir: &'a Path,
     pub tmp_dir: &'a Path,
+    /// Root-owned capture directory; screenshots still write their PNGs to
+    /// the agent-owned `tmp_dir`.
+    pub capture_dir: &'a Path,
     pub home_dir: &'a Path,
     pub export_run_id: &'a str,
     pub provider_id: &'a str,
@@ -93,6 +96,7 @@ pub struct PreviewArtifacts {
     pub mobile_png: Option<Vec<u8>>,
     /// Time spent only in `Screenshotter::capture` (not tar/routes/hash).
     pub capture_ms: u64,
+    /// Private diagnostic (redacted/capped by the exporter). Never public.
     pub error: Option<String>,
 }
 
@@ -172,6 +176,7 @@ pub struct ScreenshotRequest<'a> {
     pub work_root: &'a Path,
     pub out_dir: &'a Path,
     pub tmp_dir: &'a Path,
+    pub capture_dir: &'a Path,
     pub home_dir: &'a Path,
     pub run_as_uid: Option<u32>,
     pub run_as_gid: Option<u32>,
@@ -224,6 +229,7 @@ impl Screenshotter for PlaywrightScreenshotter {
             request.out_dir,
             request.out_dir,
             request.tmp_dir,
+            request.capture_dir,
             request.home_dir,
             request.timeout,
             "arena-screenshot",
@@ -231,7 +237,10 @@ impl Screenshotter for PlaywrightScreenshotter {
             request.run_as_uid,
             request.run_as_gid,
             &extra_env,
-            lmhub_sandbox::proc::CommandLimits::worker(),
+            // Chromium reserves several GiB of virtual address space before it
+            // renders; RLIMIT_AS is the wrong cap for the trusted screenshot
+            // command. The container memory cgroup remains the real bound.
+            lmhub_sandbox::proc::CommandLimits::screenshot(),
         );
         tokio::pin!(execute);
         let outcome = tokio::select! {
@@ -544,6 +553,7 @@ pub async fn package_preview(
             work_root: context.work_root,
             out_dir: context.out_dir,
             tmp_dir: context.tmp_dir,
+            capture_dir: context.capture_dir,
             home_dir: context.home_dir,
             run_as_uid: context.run_as_uid,
             run_as_gid: context.run_as_gid,
@@ -978,6 +988,7 @@ mod tests {
             out_dir: leaked(workspace.join("out")),
             preview_dir: preview,
             tmp_dir: leaked(root.join("tmp")),
+            capture_dir: leaked(root.join("capture")),
             home_dir: leaked(root.join(".home")),
             export_run_id: "website_2026-12-01T12-00-00-000Z",
             provider_id: "openai",
@@ -1330,6 +1341,7 @@ writeFileSync("out/index.html", "<!doctype html><html><body><main style=\"height
                 store_dir: dir.path().join(".pnpm-store"),
                 home_dir: dir.path().join(".home"),
                 tmp_dir: dir.path().join("tmp"),
+                capture_dir: dir.path().join("capture"),
                 run_as_uid: None,
                 run_as_gid: None,
                 timeout: Duration::from_secs(120),
@@ -1353,6 +1365,7 @@ writeFileSync("out/index.html", "<!doctype html><html><body><main style=\"height
                 out_dir: &workspace.join("out"),
                 preview_dir: &dir.path().join("preview"),
                 tmp_dir: &dir.path().join("tmp"),
+                capture_dir: &dir.path().join("capture"),
                 home_dir: &dir.path().join(".home"),
                 export_run_id: "website_2026-12-01T12-00-00-000Z",
                 provider_id: "mock",
