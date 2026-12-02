@@ -12,6 +12,8 @@ node_modules/
 **/node_modules/
 **/.next/
 **/out/
+**/dist/
+**/coverage/
 **/.turbo/
 **/.pnpm-store/
 **/.env

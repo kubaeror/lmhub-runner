@@ -1,5 +1,21 @@
 # Arena Docker images
 
+## Frontend image (`frontend.Dockerfile`)
+
+Build from the repository root (supported) or with `arena-frontend` as the
+context:
+
+```bash
+docker build -f docker/frontend.Dockerfile -t lmhub-arena-frontend:local .
+docker build -f docker/frontend.Dockerfile -t lmhub-arena-frontend:local arena-frontend
+```
+
+The multi-stage image installs pnpm `12.2.1`, runs the Vite build with the
+frozen lockfile, then serves `dist/` from `nginx:1.29-alpine`. Nginx provides
+SPA fallback, gzip and security headers, and proxies `/api/` (including SSE)
+to `arena-backend:8080` with `proxy_buffering off`, `X-Accel-Buffering: no`
+and a one-hour read timeout. `/healthz` is used by the image healthcheck.
+
 ## Backend/worker image (`backend.Dockerfile`)
 
 Build from the repository root:
