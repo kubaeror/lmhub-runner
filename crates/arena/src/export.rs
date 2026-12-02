@@ -46,8 +46,9 @@ use std::path::{Component, Path, PathBuf};
 pub const DEFAULT_SOURCE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 /// Default maximum preview bundle size.
 pub const DEFAULT_PREVIEW_MAX_BYTES: u64 = 200 * 1024 * 1024;
-/// Cap for `build.log` / `install.log`.
-pub const DEFAULT_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// Cap for `build.log` / `install.log`; alias of the producer's constant so
+/// the exporter and API cannot drift.
+pub const DEFAULT_LOG_MAX_BYTES: u64 = crate::build::LOG_MAX_BYTES;
 /// Cap for the private `preview-error.txt` diagnostic.
 pub const PREVIEW_ERROR_MAX_BYTES: u64 = 64 * 1024;
 

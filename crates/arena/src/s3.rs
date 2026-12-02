@@ -38,6 +38,15 @@ pub trait ArenaStore: Send + Sync {
     /// Fetch an object; `None` when the key does not exist.
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError>;
 
+    /// Fetch an object only when it fits within `max_bytes`.
+    ///
+    /// This must bound the read itself, not just the buffered result: S3 has to
+    /// reject an oversized `Content-Length` before collecting the body and
+    /// defensively cap the stream as well. Implementations return
+    /// [`StoreError::TooLarge`] without exposing the full key.
+    async fn get_bounded(&self, key: &str, max_bytes: usize)
+        -> Result<Option<Vec<u8>>, StoreError>;
+
     /// Delete an object. Deleting a missing key is not an error (S3 semantics).
     async fn delete(&self, key: &str) -> Result<(), StoreError>;
 
@@ -225,6 +234,71 @@ impl ArenaStore for S3Store {
         }
     }
 
+    async fn get_bounded(
+        &self,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        use tokio::io::AsyncReadExt as _;
+
+        validate_key(key)?;
+        match self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+        {
+            Ok(output) => {
+                // Reject before touching the body when S3 reports an oversized
+                // object; the stream cap below covers a missing/incorrect
+                // Content-Length as well.
+                if output
+                    .content_length()
+                    .is_some_and(|length| length >= 0 && length as u64 > max_bytes as u64)
+                {
+                    return Err(StoreError::TooLarge {
+                        key: key.to_string(),
+                        max_bytes,
+                    });
+                }
+                let mut reader = output.body.into_async_read().take(max_bytes as u64 + 1);
+                let mut data = Vec::new();
+                reader
+                    .read_to_end(&mut data)
+                    .await
+                    .map_err(|err| StoreError::Backend {
+                        operation: "get_object body",
+                        key: key.to_string(),
+                        message: err.to_string(),
+                    })?;
+                if data.len() > max_bytes {
+                    return Err(StoreError::TooLarge {
+                        key: key.to_string(),
+                        max_bytes,
+                    });
+                }
+                Ok(Some(data))
+            }
+            Err(err) => {
+                if err
+                    .as_service_error()
+                    .map(|service| service.is_no_such_key())
+                    .unwrap_or(false)
+                {
+                    Ok(None)
+                } else {
+                    Err(StoreError::Backend {
+                        operation: "get_object",
+                        key: key.to_string(),
+                        message: err.to_string(),
+                    })
+                }
+            }
+        }
+    }
+
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
         validate_key(key)?;
         self.client
@@ -342,6 +416,23 @@ impl ArenaStore for MemoryStore {
             .cloned())
     }
 
+    async fn get_bounded(
+        &self,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        validate_key(key)?;
+        let objects = self.objects.lock().expect("memory store mutex");
+        match objects.get(key) {
+            None => Ok(None),
+            Some(bytes) if bytes.len() > max_bytes => Err(StoreError::TooLarge {
+                key: key.to_string(),
+                max_bytes,
+            }),
+            Some(bytes) => Ok(Some(bytes.clone())),
+        }
+    }
+
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
         validate_key(key)?;
         self.objects.lock().expect("memory store mutex").remove(key);
@@ -360,18 +451,67 @@ impl ArenaStore for MemoryStore {
 }
 
 /// Errors from any store implementation.
-#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+///
+/// `Display` deliberately prints only the key's final segment: full private
+/// object keys must not reach API error logs or diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
-    #[error("invalid object key {key:?}: keys must start with {PUBLIC_PREFIX:?} and be relative")]
-    InvalidKey { key: String },
-    #[error("invalid list prefix {key:?}: prefixes must start with {PUBLIC_PREFIX:?}")]
-    InvalidPrefix { key: String },
-    #[error("s3 {operation} failed for {key}: {message}")]
+    InvalidKey {
+        key: String,
+    },
+    InvalidPrefix {
+        key: String,
+    },
+    TooLarge {
+        key: String,
+        max_bytes: usize,
+    },
     Backend {
         operation: &'static str,
         key: String,
         message: String,
     },
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidKey { key } => write!(
+                f,
+                "invalid object key {:?}: keys must start with {PUBLIC_PREFIX:?} and be relative",
+                short_key(key)
+            ),
+            Self::InvalidPrefix { key } => write!(
+                f,
+                "invalid list prefix {:?}: prefixes must start with {PUBLIC_PREFIX:?}",
+                short_key(key)
+            ),
+            Self::TooLarge { key, max_bytes } => write!(
+                f,
+                "object {:?} exceeds the {max_bytes}-byte read cap",
+                short_key(key)
+            ),
+            Self::Backend {
+                operation,
+                key,
+                message,
+            } => write!(
+                f,
+                "s3 {operation} failed for {:?}: {message}",
+                short_key(key)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+/// Last path segment, which is enough to identify the artifact in a log.
+fn short_key(key: &str) -> &str {
+    key.rsplit('/')
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .unwrap_or("object")
 }
 
 /// Public guard: only `arena/`-prefixed, relative, non-empty object keys.
@@ -459,6 +599,52 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn memory_store_bounded_read_enforces_the_exact_cap() {
+        let store = MemoryStore::new();
+        let key = "arena/run_2026-12-01T12-00-00-000Z/openai/gpt-5.5/build.log";
+        store.put(key, vec![b'x'; 8], None).await.unwrap();
+        assert_eq!(
+            store.get_bounded(key, 8).await.unwrap(),
+            Some(vec![b'x'; 8])
+        );
+        assert!(matches!(
+            store.get_bounded(key, 7).await,
+            Err(StoreError::TooLarge { max_bytes: 7, .. })
+        ));
+        assert_eq!(
+            store
+                .get_bounded(
+                    "arena/run_2026-12-01T12-00-00-000Z/openai/gpt-5.5/missing.log",
+                    8
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        // The legacy unbounded read still works for other callers.
+        assert_eq!(store.get(key).await.unwrap(), Some(vec![b'x'; 8]));
+    }
+
+    #[test]
+    fn store_errors_never_print_the_full_private_key() {
+        let key = "arena/private-run/openai/gpt-5.5/artifact-manifest.json";
+        let backend = StoreError::Backend {
+            operation: "get_object",
+            key: key.into(),
+            message: "timeout".into(),
+        };
+        let too_large = StoreError::TooLarge {
+            key: key.into(),
+            max_bytes: 2 * 1024 * 1024,
+        };
+        for error in [backend, too_large] {
+            let text = error.to_string();
+            assert!(text.contains("artifact-manifest.json"), "{text}");
+            assert!(!text.contains("arena/private-run"), "{text}");
+        }
     }
 
     #[test]

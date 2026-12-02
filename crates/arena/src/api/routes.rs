@@ -12,8 +12,9 @@ use super::{
     finish, json, map_db_error, map_publish_error, map_store_error, now_ts, query_param, read_json,
     read_optional_json, ApiError, ApiId, ApiState, RequestId,
 };
+use crate::build::LOG_MAX_BYTES;
 use crate::db::{ArenaCursor, NewArena, NewRun, MAX_LIST_LIMIT, MAX_MODELS, MAX_REPETITIONS};
-use crate::export::{ArtifactManifest, DEFAULT_LOG_MAX_BYTES};
+use crate::export::ArtifactManifest;
 use crate::s3::{run_object_key, validate_key};
 use crate::tasks::{load_task, TaskError};
 use crate::types::{
@@ -967,15 +968,13 @@ async fn run_manifest_inner(state: &ApiState, id: &str) -> Result<Response, ApiE
     let bytes = state
         .stores
         .private
-        .get(&key)
+        .get_bounded(
+            &key,
+            usize::try_from(MAX_MANIFEST_BYTES).unwrap_or(usize::MAX),
+        )
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("artifact manifest not found for this run"))?;
-    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(ApiError::payload_too_large(format!(
-            "artifact manifest exceeds {MAX_MANIFEST_BYTES} bytes"
-        )));
-    }
     let manifest: ArtifactManifest = serde_json::from_slice(&bytes)
         .map_err(|_| ApiError::validation("artifact manifest is not valid JSON"))?;
     let mut response = json(StatusCode::OK, manifest);
@@ -1016,15 +1015,10 @@ async fn run_log_inner(
     let bytes = state
         .stores
         .private
-        .get(&key)
+        .get_bounded(&key, usize::try_from(LOG_MAX_BYTES).unwrap_or(usize::MAX))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found(format!("{name} log not found for this run")))?;
-    if bytes.len() as u64 > DEFAULT_LOG_MAX_BYTES {
-        return Err(ApiError::payload_too_large(format!(
-            "{name} log exceeds {DEFAULT_LOG_MAX_BYTES} bytes"
-        )));
-    }
     let mut response = (
         StatusCode::OK,
         [(

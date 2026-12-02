@@ -15,8 +15,9 @@ use lmhub_arena::api::events::{ApiEvent, EventHub, SseTotals};
 use lmhub_arena::api::health::{DiskUsage, FixedDiskHealth};
 use lmhub_arena::api::repo::{ApiRepository, MemoryRepository};
 use lmhub_arena::api::{router, ApiState, ArenaCanceller};
+use lmhub_arena::build::LOG_MAX_BYTES;
 use lmhub_arena::config::{ArenaConfig, SecretString};
-use lmhub_arena::export::{ArtifactManifest, ManifestEntry, DEFAULT_LOG_MAX_BYTES};
+use lmhub_arena::export::{ArtifactManifest, ManifestEntry};
 use lmhub_arena::publish::NoopIndexLock;
 use lmhub_arena::s3::{ArenaStore, ArenaStores, MemoryStore, StoreError};
 use lmhub_arena::types::{
@@ -238,6 +239,38 @@ async fn call(env: &TestEnv, request: Request<Body>) -> (StatusCode, HeaderMap, 
 
 fn json(body: &[u8]) -> serde_json::Value {
     serde_json::from_slice(body).unwrap()
+}
+
+#[track_caller]
+fn assert_api_error(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &[u8],
+    expected_status: StatusCode,
+    expected_code: &str,
+) {
+    assert_eq!(status, expected_status);
+    let request_id = headers
+        .get("x-request-id")
+        .expect("every error carries x-request-id")
+        .to_str()
+        .unwrap();
+    let value = json(body);
+    assert_eq!(
+        value["error"]["requestId"], request_id,
+        "envelope must echo the header request id: {value}"
+    );
+    assert_eq!(value["error"]["code"], expected_code);
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()),
+        "error message must be present: {value}"
+    );
+    assert!(
+        !String::from_utf8_lossy(body).contains("arena/"),
+        "error body leaked a private key: {value}"
+    );
 }
 
 fn create_body(reasoning: &str) -> serde_json::Value {
@@ -981,9 +1014,36 @@ async fn manifest_endpoint_serves_the_private_document_and_rejects_bad_objects()
     }
 
     // Auth is enforced before the private object is touched.
-    let (status, _, bytes) = call(&env, request(Method::GET, &uri, None, None)).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(json(&bytes)["error"]["code"], "unauthorized");
+    let (status, headers, bytes) = call(&env, request(Method::GET, &uri, None, None)).await;
+    assert_api_error(
+        status,
+        &headers,
+        &bytes,
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+    );
+
+    // Exactly the 2 MiB cap is readable; a valid document at the boundary must
+    // still succeed (the cap is a read cap, not a post-parse trim).
+    let mut boundary = ArtifactManifest {
+        run_id: EXPORT_ID.into(),
+        model: "gpt-5.5".into(),
+        generated_at: String::new(),
+        entries: Vec::new(),
+    };
+    let base_len = serde_json::to_vec(&boundary).unwrap().len();
+    boundary.generated_at = "x".repeat(2 * 1024 * 1024 - base_len);
+    let boundary_bytes = serde_json::to_vec(&boundary).unwrap();
+    assert_eq!(boundary_bytes.len(), 2 * 1024 * 1024);
+    env.state
+        .stores
+        .private
+        .put(&manifest_key, boundary_bytes, Some("application/json"))
+        .await
+        .unwrap();
+    let (status, _, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&bytes)["runId"], EXPORT_ID);
 
     // Invalid documents are a client error, not a 500 or a partial body.
     env.state
@@ -992,22 +1052,30 @@ async fn manifest_endpoint_serves_the_private_document_and_rejects_bad_objects()
         .put(&manifest_key, b"{not json".to_vec(), None)
         .await
         .unwrap();
-    let (status, _, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(json(&bytes)["error"]["code"], "invalid_request");
-    assert!(!String::from_utf8_lossy(&bytes).contains("arena/"));
+    let (status, headers, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
+    assert_api_error(
+        status,
+        &headers,
+        &bytes,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_request",
+    );
 
-    // The 2 MiB read cap is checked before parsing.
+    // One byte over the read cap is rejected before parsing.
     env.state
         .stores
         .private
         .put(&manifest_key, vec![b'{'; 2 * 1024 * 1024 + 1], None)
         .await
         .unwrap();
-    let (status, _, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(json(&bytes)["error"]["code"], "payload_too_large");
-    assert!(!String::from_utf8_lossy(&bytes).contains("arena/"));
+    let (status, headers, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
+    assert_api_error(
+        status,
+        &headers,
+        &bytes,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+    );
 
     // Missing object and missing run are both 404 with the standard envelope.
     env.state
@@ -1016,11 +1084,10 @@ async fn manifest_endpoint_serves_the_private_document_and_rejects_bad_objects()
         .delete(&manifest_key)
         .await
         .unwrap();
-    let (status, _, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(json(&bytes)["error"]["code"], "not_found");
+    let (status, headers, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
+    assert_api_error(status, &headers, &bytes, StatusCode::NOT_FOUND, "not_found");
 
-    let (status, _, bytes) = call(
+    let (status, headers, bytes) = call(
         &env,
         request(
             Method::GET,
@@ -1030,8 +1097,7 @@ async fn manifest_endpoint_serves_the_private_document_and_rejects_bad_objects()
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(json(&bytes)["error"]["code"], "not_found");
+    assert_api_error(status, &headers, &bytes, StatusCode::NOT_FOUND, "not_found");
 }
 
 #[tokio::test]
@@ -1080,12 +1146,18 @@ async fn log_endpoint_serves_only_allowlisted_private_logs_and_enforces_caps() {
         "",
     ] {
         let uri = format!("/api/runs/{RUN_ID}/log?name={name}");
-        let (status, _, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name:?}");
-        assert_eq!(json(&bytes)["error"]["code"], "invalid_request");
+        let (status, headers, bytes) =
+            call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
+        assert_api_error(
+            status,
+            &headers,
+            &bytes,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+        );
     }
 
-    let (status, _, bytes) = call(
+    let (status, headers, bytes) = call(
         &env,
         request(
             Method::GET,
@@ -1095,10 +1167,15 @@ async fn log_endpoint_serves_only_allowlisted_private_logs_and_enforces_caps() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(json(&bytes)["error"]["code"], "invalid_request");
+    assert_api_error(
+        status,
+        &headers,
+        &bytes,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_request",
+    );
 
-    let (status, _, bytes) = call(
+    let (status, headers, bytes) = call(
         &env,
         request(
             Method::GET,
@@ -1108,8 +1185,13 @@ async fn log_endpoint_serves_only_allowlisted_private_logs_and_enforces_caps() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(json(&bytes)["error"]["code"], "unauthorized");
+    assert_api_error(
+        status,
+        &headers,
+        &bytes,
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+    );
 
     // A run that exists but has no private log object is a 404.
     let mut absent = sample_run(
@@ -1122,7 +1204,7 @@ async fn log_endpoint_serves_only_allowlisted_private_logs_and_enforces_caps() {
         sample_arena(ARENA_ID, ArenaStatus::Finished),
         vec![absent.clone()],
     );
-    let (status, _, bytes) = call(
+    let (status, headers, bytes) = call(
         &env,
         request(
             Method::GET,
@@ -1132,34 +1214,34 @@ async fn log_endpoint_serves_only_allowlisted_private_logs_and_enforces_caps() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(json(&bytes)["error"]["code"], "not_found");
-    assert!(!String::from_utf8_lossy(&bytes).contains("arena/"));
+    assert_api_error(status, &headers, &bytes, StatusCode::NOT_FOUND, "not_found");
 
-    // The 5 MiB cap matches the exporter's log cap.
+    // Exactly the producer's 5 MiB cap is readable; one byte over is 413.
     env.state
         .stores
         .private
-        .put(
-            &build_key,
-            vec![b'x'; DEFAULT_LOG_MAX_BYTES as usize + 1],
-            None,
-        )
+        .put(&build_key, vec![b'x'; LOG_MAX_BYTES as usize], None)
         .await
         .unwrap();
-    let (status, _, bytes) = call(
-        &env,
-        request(
-            Method::GET,
-            &format!("/api/runs/{RUN_ID}/log?name=build"),
-            Some(TOKEN),
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(json(&bytes)["error"]["code"], "payload_too_large");
-    assert!(!String::from_utf8_lossy(&bytes).contains("arena/"));
+    let uri = format!("/api/runs/{RUN_ID}/log?name=build");
+    let (status, _, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes.len(), LOG_MAX_BYTES as usize);
+
+    env.state
+        .stores
+        .private
+        .put(&build_key, vec![b'x'; LOG_MAX_BYTES as usize + 1], None)
+        .await
+        .unwrap();
+    let (status, headers, bytes) = call(&env, request(Method::GET, &uri, Some(TOKEN), None)).await;
+    assert_api_error(
+        status,
+        &headers,
+        &bytes,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+    );
 }
 
 #[tokio::test]
@@ -2073,6 +2155,18 @@ impl ArenaStore for FailingStore {
     async fn get(&self, _key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         Err(StoreError::Backend {
             operation: "get_object",
+            key: "test".into(),
+            message: "offline".into(),
+        })
+    }
+
+    async fn get_bounded(
+        &self,
+        _key: &str,
+        _max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        Err(StoreError::Backend {
+            operation: "get_bounded",
             key: "test".into(),
             message: "offline".into(),
         })

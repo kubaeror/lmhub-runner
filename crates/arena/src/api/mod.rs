@@ -503,9 +503,19 @@ pub fn map_create_db_error(error: DbError) -> ApiError {
     }
 }
 
-/// Map object-store failures to `503 s3_unavailable`.
+/// Map object-store failures to the stable API contract.
+///
+/// A bounded read that hits its cap becomes `413 payload_too_large`; every
+/// other failure stays `503 s3_unavailable`. `StoreError::Display` prints only
+/// the final key segment, so the logged detail never contains a full private
+/// object key.
 pub fn map_store_error(error: StoreError) -> ApiError {
-    ApiError::s3_unavailable(error.to_string())
+    match error {
+        StoreError::TooLarge { max_bytes, .. } => ApiError::payload_too_large(format!(
+            "private artifact exceeds the {max_bytes}-byte read cap"
+        )),
+        other => ApiError::s3_unavailable(other.to_string()),
+    }
 }
 
 /// Map publish/reindex failures.
@@ -748,6 +758,38 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"]["code"], "internal");
         assert!(body["error"]["requestId"].is_string());
+    }
+
+    #[test]
+    fn store_errors_redact_private_keys_and_map_too_large_to_413() {
+        let full_key = "arena/private-run-id/openai/gpt-5.5/build.log";
+        let backend = map_store_error(StoreError::Backend {
+            operation: "get_object",
+            key: full_key.into(),
+            message: "offline".into(),
+        });
+        assert_eq!(backend.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(backend.code, "s3_unavailable");
+        let detail = backend.detail.as_deref().unwrap();
+        assert!(detail.contains("build.log"), "{detail}");
+        assert!(!detail.contains("arena/private-run-id"), "{detail}");
+
+        let too_large = map_store_error(StoreError::TooLarge {
+            key: full_key.into(),
+            max_bytes: 5 * 1024 * 1024,
+        });
+        assert_eq!(too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(too_large.code, "payload_too_large");
+        assert!(
+            too_large.message.contains("5242880"),
+            "{}",
+            too_large.message
+        );
+        assert!(
+            !too_large.message.contains("arena/"),
+            "{}",
+            too_large.message
+        );
     }
 
     #[tokio::test]
