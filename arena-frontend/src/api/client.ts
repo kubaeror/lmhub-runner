@@ -262,23 +262,19 @@ export async function getRun(
   return parseJson<RunDetail>(response);
 }
 
-export async function getRunManifest(
-  id: string,
+export async function getManifestAt(
+  url: string,
   signal?: AbortSignal,
 ): Promise<ArtifactManifest> {
-  const response = await perform(`${runPath(id)}/manifest`, { signal });
+  const response = await perform(url, { signal });
   return parseJson<ArtifactManifest>(response);
 }
 
-export async function getRunLog(
-  id: string,
-  name: "build" | "install",
+export async function getLogAt(
+  url: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  const response = await perform(
-    `${runPath(id)}/log?name=${encodeURIComponent(name)}`,
-    { signal, accept: "text/plain" },
-  );
+  const response = await perform(url, { signal, accept: "text/plain" });
   return response.text();
 }
 
@@ -294,11 +290,11 @@ export async function getRunFile(
   return parseJson<SourceFileResponse>(response);
 }
 
-export async function downloadRunSource(
-  id: string,
+export async function downloadAt(
+  url: string,
   signal?: AbortSignal,
 ): Promise<Blob> {
-  const response = await perform(`${runPath(id)}/source`, {
+  const response = await perform(url, {
     signal,
     accept: "application/gzip",
   });

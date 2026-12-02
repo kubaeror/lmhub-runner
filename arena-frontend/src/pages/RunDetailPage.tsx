@@ -2,11 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 import {
   ApiError,
-  downloadRunSource,
+  downloadAt,
+  getLogAt,
+  getManifestAt,
   getRun,
   getRunFile,
-  getRunLog,
-  getRunManifest,
 } from "@/api/client";
 import type {
   ArtifactManifest,
@@ -407,9 +407,15 @@ export function RunDetailPage() {
     const controller = new AbortController();
     let disposed = false;
     setLogs({ build: EMPTY_LOG, install: EMPTY_LOG });
-    const loadOne = async (name: "build" | "install"): Promise<LogState> => {
+    const buildUrl =
+      run.buildLogUrl ??
+      `/api/runs/${encodeURIComponent(run.id)}/log?name=build`;
+    const installUrl =
+      run.installLogUrl ??
+      `/api/runs/${encodeURIComponent(run.id)}/log?name=install`;
+    const loadOne = async (url: string): Promise<LogState> => {
       try {
-        const text = await getRunLog(run.id, name, controller.signal);
+        const text = await getLogAt(url, controller.signal);
         return { status: "ready", text };
       } catch (cause) {
         if (controller.signal.aborted) {
@@ -425,11 +431,13 @@ export function RunDetailPage() {
         };
       }
     };
-    void Promise.all([loadOne("build"), loadOne("install")]).then(([build, install]) => {
-      if (!disposed) {
-        setLogs({ build, install });
-      }
-    });
+    void Promise.all([loadOne(buildUrl), loadOne(installUrl)]).then(
+      ([build, install]) => {
+        if (!disposed) {
+          setLogs({ build, install });
+        }
+      },
+    );
     return () => {
       disposed = true;
       controller.abort();
@@ -443,7 +451,9 @@ export function RunDetailPage() {
     const controller = new AbortController();
     let disposed = false;
     setManifest({ status: "loading" });
-    getRunManifest(run.id, controller.signal)
+    const manifestUrl =
+      run.manifestUrl ?? `/api/runs/${encodeURIComponent(run.id)}/manifest`;
+    getManifestAt(manifestUrl, controller.signal)
       .then((next) => {
         if (!disposed) {
           setManifest({ status: "ready", manifest: next });
@@ -516,7 +526,7 @@ export function RunDetailPage() {
     setDownloading(true);
     setDownloadError(null);
     try {
-      const blob = await downloadRunSource(run.id);
+      const blob = await downloadAt(run.sourceUrl);
       if (
         typeof URL.createObjectURL !== "function" ||
         typeof URL.revokeObjectURL !== "function"
