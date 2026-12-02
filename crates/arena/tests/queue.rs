@@ -45,11 +45,40 @@ async fn lock_db() -> tokio::sync::MutexGuard<'static, ()> {
         .await
 }
 
-async fn lock_docker() -> tokio::sync::MutexGuard<'static, ()> {
-    DOCKER_LOCK
+async fn lock_docker() -> (tokio::sync::MutexGuard<'static, ()>, Option<std::fs::File>) {
+    let guard = DOCKER_LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
-        .await
+        .await;
+    (guard, cross_process_docker_lock())
+}
+
+/// Serialize Docker suites across test binaries. The in-process mutex only
+/// covers this binary; the queue and dispatcher integration tests can run
+/// concurrently under nextest.
+fn cross_process_docker_lock() -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open("/tmp/lmhub-arena-docker-suite.lock")
+            .ok()?;
+        // Blocking is fine in tests: the lock is held only for one Docker case.
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if result == 0 {
+            Some(file)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 fn require_integration() -> bool {

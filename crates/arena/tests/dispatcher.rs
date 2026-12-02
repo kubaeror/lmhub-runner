@@ -396,6 +396,30 @@ async fn test_docker() -> Option<(DockerRuntime, String, String)> {
     Some((runtime, socket_volume, store_volume))
 }
 
+fn cross_process_docker_lock() -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open("/tmp/lmhub-arena-docker-suite.lock")
+            .ok()?;
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if result == 0 {
+            Some(file)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 fn stub_worker() -> Vec<String> {
     let script = r#"
 set -eu
@@ -423,6 +447,10 @@ EOF
 
 #[tokio::test]
 async fn live_stub_run_claims_launches_finishes_publishes_and_indexes() {
+    let Some(_docker_lock) = cross_process_docker_lock() else {
+        eprintln!("skipping dispatcher e2e: Docker suite lock unavailable");
+        return;
+    };
     let Some(db) = test_repo().await else {
         return;
     };
