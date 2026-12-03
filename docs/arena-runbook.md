@@ -53,16 +53,18 @@ production compose; the Coolify proxy reaches the frontend over the external
 
 Upstream `minio/minio` and `quay.io/minio/minio` images were withdrawn in 2026,
 and `minio/mc` was archived with them. This compose uses the maintained,
-drop-in-compatible community forks:
+drop-in-compatible community forks, pinned to multi-arch manifest-list digests:
 
-- `pgsty/minio:RELEASE.2026-08-04T00-00-00Z`
-- `pgsty/mc:RELEASE.2026-11-12T00-00-00Z`
+- `pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372`
+- `pgsty/mc:RELEASE.2026-11-12T00-00-00Z@sha256:b532278b7a3747dbab6fe45eebb40a653efa704e6758e24e9d9ec54fc96c1800`
 
-They keep the `minio`/`mc` commands, `MINIO_ROOT_*` variables and bucket/IAM
-behavior used by `minio-init`. If your organization requires a different
-registry mirror or a newer Silo release, update both image references together
-and re-run the policy test in section 5. Do not silently switch to an
-unmaintained upstream tag.
+They keep the `minio`/`mc` commands, `MINIO_ROOT_*` variables, bucket/IAM API
+and health endpoint used by `minio-init`. If your organization requires a
+different registry mirror or a newer Silo release, update **both** compose
+files, run `docker compose config`, and re-run the policy/rotation test in
+section 5. Never replace the digest with a tag-only reference; resolve the new
+manifest-list digest with `docker buildx imagetools inspect` or
+`docker manifest inspect` first.
 
 ## 2. Build, publish and pin the backend image [operator]
 
@@ -116,8 +118,12 @@ secrets. Use `.env.arena.example` for reviewable output.
 
 ## 3. Secrets and environment [operator]
 
-Copy `.env.arena.example` to `.env.arena` on the deployment host, or enter the
-same keys in the Coolify environment UI. Never commit the filled-in file.
+Install a private copy with
+`install -m 600 .env.arena.example .env.arena` on the deployment host, or enter
+the same keys in the Coolify environment UI. Never commit the filled-in file;
+`.env`, `.env.arena` and `.env.*` are git-ignored (only
+`.env.arena.example` is tracked). If the file already exists, `chmod 600
+.env.arena` before filling it.
 
 | Variable | Required | Notes |
 |----------|----------|-------|
@@ -152,12 +158,18 @@ no environment by design.
 
 ### Rotation
 
-- **Backend MinIO user**: change `MINIO_ACCESS_KEY_ID`/`MINIO_SECRET_ACCESS_KEY`
-  in the environment and redeploy. `minio-init` updates the existing user's
-  secret, then the backend restarts with the new value. Do the two together to
-  avoid a window of 403s.
-- **Display MinIO user**: change the display values, redeploy `minio-init`, then
-  update the display deployment. The display can only read the preview bucket.
+- **Backend MinIO user**: changing only `MINIO_SECRET_ACCESS_KEY` (same
+  `MINIO_ACCESS_KEY_ID`) updates the existing user in place; the old secret is
+  rejected immediately. Changing `MINIO_ACCESS_KEY_ID` creates the new user and
+  `minio-init` removes every other user still attached to the `arena-backend`
+  (or dev-public) policy, so the old access key is revoked rather than left
+  enabled. Redeploy `minio-init` and the backend together to avoid a 403
+  window. The cleanup only touches users attached to the Arena policies; it
+  never removes unrelated MinIO users.
+- **Display MinIO user**: the same rules apply to `MINIO_DISPLAY_ACCESS_KEY` /
+  `MINIO_DISPLAY_SECRET_KEY`; the stale display user is removed because it is
+  attached to `arena-display`. Update the display deployment after rotating.
+  The display can only read the preview bucket.
 - **MinIO root**: change both root values, recreate the MinIO container, then
   recreate `minio-init`. Root is not used by the backend, so no backend
   restart is needed if the backend credentials are unchanged.
@@ -203,7 +215,9 @@ Do not run `docker-compose.dev.yml` on the same Docker host as production
 without care: both stacks deliberately pin the global `arena-pnpm-store` volume,
 and each backend's worker code mounts it by that fixed name. The socket volumes
 are dev/prod distinct, but the pnpm store is shared package data. Use separate
-hosts or stop one stack when testing the other.
+hosts or stop one stack when testing the other. Stop a stack with plain
+`docker compose down`; do **not** use `down -v`, which removes the shared pnpm
+store along with the dev database/MinIO/export/socket volumes.
 
 ## 5. MinIO init and policy verification [operator]
 
@@ -226,9 +240,13 @@ The script creates:
 - policies `arena-backend`, `arena-display`, and (dev only)
   `arena-backend-dev-public`.
 
-It never prints secrets, refuses non-default bucket names that do not match the
-checked-in policy resources, and uses `mc admin user add` for in-place secret
-rotation. To inspect without exposing credentials, reuse the service
+It never prints secrets, passes credentials to `mc` on stdin rather than argv,
+refuses non-default bucket names that do not match the checked-in policy
+resources, and uses `mc admin user add` for in-place secret rotation. When an
+access-key ID changes, it also removes every other user still attached to
+`arena-backend`, `arena-display` or `arena-backend-dev-public`, so an old ID is
+revoked instead of remaining enabled. Users outside those policies are never
+touched. To inspect without exposing credentials, reuse the service
 environment:
 
 ```bash
@@ -253,8 +271,11 @@ Expected access:
 The local verification in this repository starts only MinIO and `minio-init`
 from the dev compose, then proves: both buckets exist; backend can put/get
 private and preview; display can list/get preview; display is denied private
-list/get and preview write. See the task report for the captured output. Re-run
-the equivalent checks after changing policies or upgrading MinIO.
+list/get and preview write. It also rotates both access-key IDs and verifies
+the old backend/display credentials are rejected after `minio-init` removes the
+stale users, then restores the default dev IDs. See the task report for the
+captured output. Re-run the equivalent checks after changing policies or
+upgrading MinIO.
 
 ## 6. Cloudflare Access and DNS [operator]
 
@@ -350,15 +371,26 @@ Example logical backup (run from a host with access; adjust names):
 # Postgres, custom format; encrypt before copying off-site.
 pg_dump -Fc "$DATABASE_URL" -f "arena-$(date -u +%Y%m%dT%H%M%SZ).dump"
 
-# MinIO buckets; mc reads credentials from the environment, not argv.
+# MinIO buckets. The minio-init service is read-only, so mount a writable
+# backup directory at /backup for this one-off run. Credentials are piped on
+# stdin, never passed as mc argv.
+BACKUP_DIR="${ARENA_BACKUP_DIR:-/secure/arena-backup}"
+install -d -m 700 "$BACKUP_DIR/private" "$BACKUP_DIR/preview"
 docker compose --env-file .env.arena -f docker-compose.coolify.yml \
-  run --rm --no-deps --entrypoint sh minio-init -c '
-    mc alias set local "$MINIO_ENDPOINT" "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
-    mc mirror --preserve "local/lmhub-arena-private" /backup/private
-    mc mirror --preserve "local/lmhub-arena-preview" /backup/preview
+  run --rm --no-deps \
+  -v "$BACKUP_DIR:/backup:rw" \
+  --entrypoint sh minio-init -c '
+    printf "%s\n%s\n" "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" \
+      | mc alias set local "$MINIO_ENDPOINT" >/dev/null
+    mc mirror --preserve local/lmhub-arena-private /backup/private
+    mc mirror --preserve local/lmhub-arena-preview /backup/preview
   '
-# Mount a backup target at /backup or stream the mirror to off-site S3.
 ```
+
+For an off-site target, create a second alias from a secret-manager-provided
+credential pair (again via stdin, not argv) and mirror to `backup/<bucket>`;
+encrypt the target and restrict read access. Never put the root password in a
+shell history line or a command argument.
 
 Prefer `mc mirror` to an off-site S3/immutable target, or a volume snapshot
 coordinated with MinIO. Encrypt at rest/in transit, restrict who can read the
@@ -418,7 +450,7 @@ Rollback:
 | Backend unhealthy, disk check fails | free space above 80%; clean old exports/worker volumes or grow the disk |
 | Frontend 502 | backend health; Nginx resolves `arena-backend` over `arena-control`; both services on that network |
 | Frontend loads but API 401 | token mismatch, Access in front, or browser sessionStorage cleared; verify with curl inside the network |
-| Worker container fails immediately | `WORKER_IMAGE` digest, image pull credentials, task cately | `WORKER_IMAGE` digest, image pull credentials, task catalog, `docker logs arena-run-*`; workers have no provider/S3/DB env by design |
+| Worker container fails immediately | `WORKER_IMAGE` digest, image pull credentials, task catalog, `docker logs arena-run-*`; workers have no provider/S3/DB env by design |
 | Workers cannot install pnpm packages | `arena-pnpm-store` was deleted/replaced or not the exact fixed name; first start should seed it from the backend image |
 | Coolify cannot route frontend | external `coolify` network exists and frontend is attached; domain/port 80; no backend public route |
 | MinIO console needed | production does not publish 9001; use an SSH tunnel or `docker compose exec` (do not expose it publicly) |

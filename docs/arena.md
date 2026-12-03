@@ -86,10 +86,13 @@ docker compose -f docker-compose.dev.yml exec postgres \
   psql -U arena -d lmhub_arena -c 'select count(*) from runs;'
 ```
 
-Stop the stack with `docker compose -f docker-compose.dev.yml down`. Add `-v`
-only when you intentionally want to delete the dev database, MinIO data and
-export/socket volumes. The `arena-pnpm-store` volume is shared by design; do not
-delete it while workers may be installing.
+Stop the stack with `docker compose -f docker-compose.dev.yml down`. Do **not**
+use `down -v` for routine cleanup: it also removes `arena-pnpm-store` (the
+shared offline pnpm store), plus the dev database, MinIO data and
+export/socket volumes. `arena-pnpm-store` is shared by design; deleting it
+forces a reseed and breaks any worker that is installing. Remove only a
+specific obsolete volume with `docker volume rm`, never while workers may be
+installing.
 
 ### Dev volume names
 

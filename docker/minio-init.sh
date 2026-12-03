@@ -6,9 +6,17 @@
 # the checked-in policies. It is safe to re-run: users are updated in place,
 # policies are replaced, and buckets are created with --ignore-existing.
 #
+# Managed-user cleanup: every user attached to `arena-backend`,
+# `arena-display` or `arena-backend-dev-public` is owned by this script. After
+# the current users are created, any other user attached to those policies is
+# removed (or disabled if removal fails). This makes an access-key ID change
+# revoke the old user instead of leaving it enabled. Users not attached to
+# these policies are never touched.
+#
 # Secrets are read from the environment and are never printed. Do not add
-# `set -x`, and keep every mc invocation that receives a secret redirected to
-# /dev/null. The only output is bucket/user names and the final summary.
+# `set -x`. `mc alias set` and `mc admin user add` receive credentials on stdin,
+# never in argv, and their output is redirected to /dev/null. The only output
+# is bucket/user names and the final summary.
 #
 # Required env:
 #   MINIO_ENDPOINT, MINIO_ROOT_USER, MINIO_ROOT_PASSWORD
@@ -61,6 +69,9 @@ do
     require "$name"
 done
 
+[ "$MINIO_ACCESS_KEY_ID" != "$MINIO_DISPLAY_ACCESS_KEY" ] \
+    || fail "MINIO_ACCESS_KEY_ID and MINIO_DISPLAY_ACCESS_KEY must differ"
+
 # The policies are checked in with these resource names. Refuse to create a
 # misleading user rather than silently granting access to the wrong bucket.
 [ "$MINIO_PRIVATE_BUCKET" = "lmhub-arena-private" ] \
@@ -94,10 +105,11 @@ fi
 
 # Wait for MinIO. `depends_on: service_healthy` normally covers this; the retry
 # loop also handles a healthy endpoint that is still finishing startup or a
-# compose invocation without health propagation. Never echo the alias command.
+# compose invocation without health propagation. Credentials go through stdin.
 attempt=0
 while [ "$attempt" -lt 60 ]; do
-    if mc alias set local "$MINIO_ENDPOINT" "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null 2>&1 \
+    if printf '%s\n%s\n' "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" \
+        | mc alias set local "$MINIO_ENDPOINT" >/dev/null 2>&1 \
         && mc ready local >/dev/null 2>&1
     then
         break
@@ -130,10 +142,12 @@ mc admin policy create local arena-backend /policies/backend.json >/dev/null
 mc admin policy create local arena-display /policies/display.json >/dev/null
 log "policies arena-backend and arena-display applied"
 
-# mc admin user add also updates the secret when the user already exists, so
-# credential rotation is a redeploy with a changed environment value.
-mc admin user add local "$MINIO_ACCESS_KEY_ID" "$MINIO_SECRET_ACCESS_KEY" >/dev/null
-mc admin user add local "$MINIO_DISPLAY_ACCESS_KEY" "$MINIO_DISPLAY_SECRET_KEY" >/dev/null
+# mc admin user add also updates the secret when the user already exists.
+# Credentials are piped so they cannot appear in the process argv.
+printf '%s\n%s\n' "$MINIO_ACCESS_KEY_ID" "$MINIO_SECRET_ACCESS_KEY" \
+    | mc admin user add local >/dev/null
+printf '%s\n%s\n' "$MINIO_DISPLAY_ACCESS_KEY" "$MINIO_DISPLAY_SECRET_KEY" \
+    | mc admin user add local >/dev/null
 mc admin policy attach local arena-backend --user "$MINIO_ACCESS_KEY_ID" >/dev/null
 mc admin policy attach local arena-display --user "$MINIO_DISPLAY_ACCESS_KEY" >/dev/null
 log "users $MINIO_ACCESS_KEY_ID (read/write private+preview) and $MINIO_DISPLAY_ACCESS_KEY (read-only preview) ready"
@@ -149,5 +163,55 @@ else
     # Detach it so a production-style run cannot retain dev-only access.
     mc admin policy detach local arena-backend-dev-public --user "$MINIO_ACCESS_KEY_ID" >/dev/null 2>&1 || true
 fi
+
+# Parse the user names from the policy-entity JSON without jq (the mc image is
+# minimal). The response is JSON lines containing one or more `"users":[...]`
+# arrays; `groups` is ignored because this script manages users only.
+managed_entities=$(mc admin policy entities local \
+    --policy arena-backend \
+    --policy arena-display \
+    --policy arena-backend-dev-public \
+    --json) || fail "cannot list users attached to the Arena policies"
+
+managed_users=$(
+    printf '%s\n' "$managed_entities" | while IFS= read -r line; do
+        rest=$line
+        while :; do
+            case "$rest" in
+                *'"users":['*) ;;
+                *) break ;;
+            esac
+            rest=${rest#*'"users":['}
+            list=${rest%%]*}
+            rest=${rest#*]}
+            old_ifs=$IFS
+            IFS=,
+            for user in $list; do
+                IFS=$old_ifs
+                user=${user#\"}
+                user=${user%\"}
+                user=$(printf '%s' "$user" | tr -d '[:space:]')
+                [ -n "$user" ] && printf '%s\n' "$user"
+                IFS=,
+            done
+            IFS=$old_ifs
+        done
+    done | sort -u
+)
+
+# Remove stale users that still carry one of the Arena policies. This covers
+# both an access-key ID change and a rotation where only one role changes.
+for user in $managed_users; do
+    if [ "$user" = "$MINIO_ACCESS_KEY_ID" ] || [ "$user" = "$MINIO_DISPLAY_ACCESS_KEY" ]; then
+        continue
+    fi
+    if mc admin user remove local "$user" >/dev/null 2>&1; then
+        log "revoked stale managed user $user"
+    elif mc admin user disable local "$user" >/dev/null 2>&1; then
+        log "disabled stale managed user $user"
+    else
+        fail "could not revoke stale managed user $user"
+    fi
+done
 
 log "done"

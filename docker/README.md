@@ -22,9 +22,12 @@ open http://127.0.0.1:8081      # token: dev-token
 The backend image build is the slow part (Rust release build + pnpm/Playwright
 seed). The dev stack uses committed local-only credentials, MinIO for
 `lmhub-cache`/private/preview, and provider keys from optional environment
-variables. `docker compose -f docker-compose.dev.yml down` stops it; `-v`
-deletes the dev database/MinIO/exports volumes. Do not delete
-`arena-pnpm-store` while workers may be installing.
+variables. `docker compose -f docker-compose.dev.yml down` stops it. Do **not**
+use `down -v` for routine cleanup: it also removes the shared
+`arena-pnpm-store` volume (and the dev socket/export volumes), which forces
+Docker to reseed the offline store and breaks any worker that is installing.
+Remove only a specific obsolete volume with `docker volume rm`, and never while
+workers may be installing.
 
 ## Production compose notes
 
@@ -43,18 +46,32 @@ deletes the dev database/MinIO/exports volumes. Do not delete
   public bucket in MinIO.
 - Upstream `minio/minio` and `quay.io/minio/minio` images were withdrawn in
   2026, and `minio/mc` was archived. The compose files use the maintained
-  drop-in forks `pgsty/minio:RELEASE.2026-08-04T00-00-00Z` and
-  `pgsty/mc:RELEASE.2026-11-12T00-00-00Z`. They keep the `minio`/`mc` commands,
-  `MINIO_ROOT_*` variables and IAM behavior used by `minio-init`. Change both
-  references together if you mirror them internally.
+  drop-in forks, pinned to multi-arch manifest-list digests:
+
+  ```text
+  pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+  pgsty/mc:RELEASE.2026-11-12T00-00-00Z@sha256:b532278b7a3747dbab6fe45eebb40a653efa704e6758e24e9d9ec54fc96c1800
+  ```
+
+  They keep the `minio`/`mc` commands, `MINIO_ROOT_*` variables, bucket/IAM API
+  and health endpoint used by `minio-init`. To update, resolve the new
+  multi-arch digest (`docker buildx imagetools inspect pgsty/minio:TAG` or
+  `docker manifest inspect`), change **both** compose files, run
+  `docker compose config`, and re-run the MinIO policy/rotation test. Never
+  replace the digest with a tag-only reference.
 - `docker/minio-init.sh` is idempotent: it waits for MinIO, creates buckets,
   creates/updates the backend and display users, and applies
   `docker/minio-policies/{backend,display}.json` (plus the dev-public policy
-  only when `MINIO_CREATE_PUBLIC_BUCKET=1`). It never prints secrets and
-  refuses non-default bucket names that would not match the policy resources.
-- Copy `.env.arena.example` to `.env.arena`, fill the placeholders, and run
-  `docker compose --env-file .env.arena -f docker-compose.coolify.yml config`.
-  That command resolves secrets; use the example file when sharing output.
+  only when `MINIO_CREATE_PUBLIC_BUCKET=1`). It pipes credentials on stdin
+  instead of argv, never prints secrets, refuses non-default bucket names that
+  would not match the policy resources, and revokes stale users still attached
+  to the Arena policies when an access-key ID changes.
+- Install a private env copy with
+  `install -m 600 .env.arena.example .env.arena`, fill the placeholders, and
+  run `docker compose --env-file .env.arena -f docker-compose.coolify.yml config`.
+  `.env`, `.env.arena` and `.env.*` are git-ignored; only the example is
+  tracked. That command resolves secrets; use the example file when sharing
+  output.
 
 ## Frontend image (`frontend.Dockerfile`)
 
