@@ -1,4 +1,60 @@
-# Arena Docker images
+# Arena Docker images and compose stacks
+
+The repository ships two compose stacks:
+
+| File | Use |
+|------|-----|
+| `docker-compose.dev.yml` | Local Postgres 18.7 + MinIO + backend + frontend (ports 8080/8081, token `dev-token`) |
+| `docker-compose.coolify.yml` | Production/Coolify: external Postgres and SeaweedFS, private MinIO, no public backend port |
+
+Full architecture, API and operator instructions live in
+[`docs/arena.md`](../docs/arena.md) and
+[`docs/arena-runbook.md`](../docs/arena-runbook.md).
+
+## Local compose quickstart
+
+```bash
+docker compose -f docker-compose.dev.yml up -d postgres minio minio-init
+docker compose -f docker-compose.dev.yml up -d --build arena-backend arena-frontend
+open http://127.0.0.1:8081      # token: dev-token
+```
+
+The backend image build is the slow part (Rust release build + pnpm/Playwright
+seed). The dev stack uses committed local-only credentials, MinIO for
+`lmhub-cache`/private/preview, and provider keys from optional environment
+variables. `docker compose -f docker-compose.dev.yml down` stops it; `-v`
+deletes the dev database/MinIO/exports volumes. Do not delete
+`arena-pnpm-store` while workers may be installing.
+
+## Production compose notes
+
+- The backend image must be an immutable digest:
+  `ARENA_BACKEND_IMAGE=ghcr.io/OWNER/lmhub-arena-backend@sha256:...`. Compose
+  passes the same value as `WORKER_IMAGE`.
+- The backend has no published port; only the frontend publishes
+  `${ARENA_FRONTEND_PORT:-8080}:80` and proxies `/api/` to
+  `arena-backend:8080` over `arena-control`.
+- `arena-llm-sock` and `arena-pnpm-store` are pinned as **explicit volume
+  names** because the backend passes those names to the Docker API when it
+  creates worker containers. A Compose project prefix would make workers mount
+  empty volumes and break the offline install/LLM proxy.
+- MinIO is private/preview only. The public `lmhub-cache` bucket remains the
+  existing external SeaweedFS; `S3_*` points at it. Do not create another
+  public bucket in MinIO.
+- Upstream `minio/minio` and `quay.io/minio/minio` images were withdrawn in
+  2026, and `minio/mc` was archived. The compose files use the maintained
+  drop-in forks `pgsty/minio:RELEASE.2026-08-04T00-00-00Z` and
+  `pgsty/mc:RELEASE.2026-11-12T00-00-00Z`. They keep the `minio`/`mc` commands,
+  `MINIO_ROOT_*` variables and IAM behavior used by `minio-init`. Change both
+  references together if you mirror them internally.
+- `docker/minio-init.sh` is idempotent: it waits for MinIO, creates buckets,
+  creates/updates the backend and display users, and applies
+  `docker/minio-policies/{backend,display}.json` (plus the dev-public policy
+  only when `MINIO_CREATE_PUBLIC_BUCKET=1`). It never prints secrets and
+  refuses non-default bucket names that would not match the policy resources.
+- Copy `.env.arena.example` to `.env.arena`, fill the placeholders, and run
+  `docker compose --env-file .env.arena -f docker-compose.coolify.yml config`.
+  That command resolves secrets; use the example file when sharing output.
 
 ## Frontend image (`frontend.Dockerfile`)
 
