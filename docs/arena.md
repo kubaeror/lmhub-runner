@@ -35,9 +35,11 @@ bucket; it cannot see private artifacts. See
 
 ## Local development quickstart
 
-Prerequisites: Docker with the Compose plugin (v2), about 10 GiB free, and a
+Prerequisites: Docker with the Compose plugin (v2), about 20 GiB free, and a
 Linux host for the worker `SETUID`/`SETGID` sandbox. No provider key is needed
-for mock-only work; the image smoke test below uses `providerId=mock`.
+to start the stack, browse the panel or run the image smoke test (which uses
+`providerId=mock`); creating a real arena through the API needs a key for the
+selected provider/model.
 
 ```bash
 # 1. Start Postgres, MinIO and the one-shot bucket/user init.
@@ -65,9 +67,12 @@ Default local endpoints:
 | MinIO console | http://127.0.0.1:9001 (`arena-dev-root` / `arena-dev-root-password`) |
 | Postgres | internal only: `arena:arena@postgres:5432/lmhub_arena` |
 
-Provider keys are optional. Export `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or
+Provider keys are optional for starting the stack and using the panel. To
+create an arena, export `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or
 `GEMINI_API_KEY` before `docker compose up`, or put them in a git-ignored
-`.env`; the dev compose file reads them with empty defaults.
+`.env`; the dev compose file reads them with empty defaults. The mock worker
+used by `scripts/arena-image-smoke.sh` runs directly from a spec and does not
+need the dev stack or a provider key.
 
 Useful checks:
 

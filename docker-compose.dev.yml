@@ -7,9 +7,11 @@
 #   docker compose -f docker-compose.dev.yml up -d --build
 #   open http://127.0.0.1:8081  (token: dev-token)
 #
-# Provider keys are optional: create a git-ignored `.env` with OPENAI_API_KEY/
-# ANTHROPIC_API_KEY/GEMINI_API_KEY, or export them before `docker compose up`.
-# Mock-only tasks and the unit/integration tests work without any keys.
+# Provider keys are optional for starting the stack, browsing the panel and
+# running the image smoke/Rust tests. Creating a real arena through the API
+# needs a key for the selected model: create a git-ignored `.env` with
+# OPENAI_API_KEY/ANTHROPIC_API_KEY/GEMINI_API_KEY, or export them before
+# `docker compose up`.
 
 name: ${COMPOSE_PROJECT_NAME:-lmhub-arena-dev}
 
