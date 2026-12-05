@@ -41,6 +41,13 @@ RUN pnpm build
 
 FROM nginx:1.29-alpine AS runtime
 
+# Pull patched Alpine packages (brotli/libxslt/openssl/curl and friends) into
+# the runtime layer; Coolify's image scan blocks deployments with exploited
+# fixed-in CVEs even when the vulnerable package is only a transitive base
+# dependency. Keep this before copying the app so it is cached independently.
+RUN apk upgrade --no-cache \
+    && rm -rf /var/cache/apk/*
+
 # The default page is replaced entirely by the Vite output.
 RUN rm -rf /usr/share/nginx/html/*
 COPY --from=build /src/dist/ /usr/share/nginx/html/
