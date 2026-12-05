@@ -1,0 +1,203 @@
+# Local Arena stack: Postgres + MinIO + backend + frontend.
+#
+# This stack is for development only. It deliberately uses local, committed
+# credentials (dev-token, arena/arena, arena-dev-*) and must never be exposed
+# to the internet. Production uses docker-compose.coolify.yml.
+#
+#   docker compose -f docker-compose.dev.yml up -d --build
+#   open http://127.0.0.1:8081  (token: dev-token)
+#
+# Provider keys are optional for starting the stack, browsing the panel and
+# running the image smoke/Rust tests. Creating a real arena through the API
+# needs a key for the selected model: create a git-ignored `.env` with
+# OPENAI_API_KEY/ANTHROPIC_API_KEY/GEMINI_API_KEY, or export them before
+# `docker compose up`.
+
+name: ${COMPOSE_PROJECT_NAME:-lmhub-arena-dev}
+
+services:
+  postgres:
+    image: postgres:18.7-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: arena-dev-postgres
+      POSTGRES_DB: lmhub_arena
+      POSTGRES_INITDB_ARGS: --data-checksums
+    volumes:
+      # PostgreSQL 18 images keep PGDATA under /var/lib/postgresql/18/docker;
+      # mount the parent so the versioned directory is preserved.
+      - arena-dev-postgres-data:/var/lib/postgresql
+      - ./docker/postgres-init.sql:/docker-entrypoint-initdb.d/10-arena.sql:ro
+    healthcheck:
+      # The temporary init server listens on the Unix socket only, so a TCP
+      # response means the init scripts (role/database) have finished.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U arena -d lmhub_arena || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks:
+      - arena-control
+
+  minio:
+    # Upstream minio/minio and quay.io/minio/minio images were withdrawn in
+    # 2026. pgsty/minio is the maintained, drop-in-compatible community fork.
+    # The digest is the multi-arch manifest list; update both compose files
+    # together and rerun the MinIO policy/rotation test. See docker/README.md.
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-arena-dev-root}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-arena-dev-root-password}
+    volumes:
+      - arena-dev-minio-data:/data
+    ports:
+      # Convenience only: the dev console is bound to localhost.
+      - "127.0.0.1:${ARENA_DEV_MINIO_CONSOLE_PORT:-9001}:9001"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    networks:
+      - arena-control
+
+  minio-init:
+    image: pgsty/mc:RELEASE.2026-11-12T00-00-00Z@sha256:b532278b7a3747dbab6fe45eebb40a653efa704e6758e24e9d9ec54fc96c1800
+    restart: "no"
+    entrypoint: ["/bin/sh", "/init/minio-init.sh"]
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-arena-dev-root}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-arena-dev-root-password}
+      MINIO_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY_ID:-arena-backend}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_SECRET_ACCESS_KEY:-arena-dev-backend-secret}
+      MINIO_DISPLAY_ACCESS_KEY: ${MINIO_DISPLAY_ACCESS_KEY:-arena-display}
+      MINIO_DISPLAY_SECRET_KEY: ${MINIO_DISPLAY_SECRET_KEY:-arena-dev-display-secret}
+      MINIO_PRIVATE_BUCKET: lmhub-arena-private
+      MINIO_PREVIEW_BUCKET: lmhub-arena-preview
+      MINIO_CREATE_PUBLIC_BUCKET: "1"
+      MINIO_PUBLIC_BUCKET: lmhub-cache
+      MC_CONFIG_DIR: /tmp/mc
+    volumes:
+      - ./docker/minio-init.sh:/init/minio-init.sh:ro
+      - ./docker/minio-policies:/policies:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - arena-control
+
+  arena-backend:
+    image: ${ARENA_DEV_BACKEND_IMAGE:-lmhub-arena-backend:dev}
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    command: ["arena", "serve"]
+    restart: unless-stopped
+    stop_grace_period: 120s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      ARENA_BIND: 0.0.0.0:8080
+      ARENA_TOKEN: ${ARENA_TOKEN:-dev-token}
+      DATABASE_URL: ${DATABASE_URL:-postgres://arena:arena@postgres:5432/lmhub_arena}
+      # Dev uses MinIO for all three buckets. Production keeps lmhub-cache on
+      # the external SeaweedFS and only private/preview on MinIO.
+      S3_ENDPOINT: http://minio:9000
+      S3_REGION: us-east-1
+      S3_BUCKET: lmhub-cache
+      S3_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY_ID:-arena-backend}
+      S3_SECRET_ACCESS_KEY: ${MINIO_SECRET_ACCESS_KEY:-arena-dev-backend-secret}
+      S3_FORCE_PATH_STYLE: "1"
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_REGION: us-east-1
+      MINIO_PRIVATE_BUCKET: lmhub-arena-private
+      MINIO_PREVIEW_BUCKET: lmhub-arena-preview
+      MINIO_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY_ID:-arena-backend}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_SECRET_ACCESS_KEY:-arena-dev-backend-secret}
+      MINIO_FORCE_PATH_STYLE: "1"
+      ARENA_TASKS_DIR: /opt/arena/tasks
+      ARENA_LLM_SOCKET: /run/arena/llm.sock
+      ARENA_LLM_SOCKET_VOLUME: arena-dev-llm-sock
+      ARENA_EXPORT_ROOT: /var/lib/arena-exports
+      WORKER_IMAGE: ${ARENA_DEV_BACKEND_IMAGE:-lmhub-arena-backend:dev}
+      RUST_LOG: ${RUST_LOG:-info}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    ports:
+      - "${ARENA_DEV_BACKEND_PORT:-8080}:8080"
+    volumes:
+      # The backend creates worker containers through the host daemon.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Worker-visible LLM proxy socket. The name must match
+      # ARENA_LLM_SOCKET_VOLUME because worker containers mount it by name.
+      - arena-dev-llm-sock:/run/arena
+      - arena-dev-exports:/var/lib/arena-exports
+      # Workers mount the fixed name `arena-pnpm-store`; mounting it here also
+      # seeds the empty volume from the backend image on first start.
+      - arena-pnpm-store:/work/.pnpm-store
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python3 -c 'import os,urllib.request,sys;
+          r=urllib.request.Request("http://127.0.0.1:8080/api/health",headers={"Authorization":"Bearer "+os.environ["ARENA_TOKEN"]});
+          sys.exit(0 if urllib.request.urlopen(r,timeout=5).status==200 else 1)'
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 180s
+    networks:
+      - arena-control
+
+  arena-frontend:
+    image: ${ARENA_DEV_FRONTEND_IMAGE:-lmhub-arena-frontend:dev}
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      arena-backend:
+        condition: service_healthy
+    ports:
+      - "${ARENA_DEV_FRONTEND_PORT:-8081}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - arena-control
+
+networks:
+  arena-control:
+    driver: bridge
+
+volumes:
+  # Explicit names are required for the socket and pnpm volumes: the backend
+  # passes these names to the Docker API when it creates worker containers, so
+  # a Compose project prefix would make the worker mount an empty volume.
+  arena-dev-llm-sock:
+    name: arena-dev-llm-sock
+  arena-pnpm-store:
+    name: arena-pnpm-store
+  arena-dev-exports:
+    name: arena-dev-exports
+  arena-dev-minio-data:
+    name: arena-dev-minio-data
+  arena-dev-postgres-data:
+    name: arena-dev-postgres-data

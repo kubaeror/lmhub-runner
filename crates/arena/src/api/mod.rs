@@ -174,6 +174,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/arenas/{id}/retry", post(routes::retry_arena))
         .route("/api/arenas/{id}/events", get(routes::arena_events))
         .route("/api/runs/{id}", get(routes::get_run))
+        .route("/api/runs/{id}/manifest", get(routes::run_manifest))
+        .route("/api/runs/{id}/log", get(routes::run_log))
         .route("/api/runs/{id}/source", get(routes::run_source))
         .route("/api/runs/{id}/file", get(routes::run_file))
         // Admin extension used by `arena reindex`; there is no CLI/S3 access.
@@ -397,6 +399,13 @@ impl ApiError {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, "budget_exceeded", message)
     }
 
+    /// A private artifact exceeded its endpoint's fixed read cap. The caller
+    /// gets a distinct status (`413`) and code so the SPA can explain that the
+    /// object is too large rather than treating it as malformed.
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", message)
+    }
+
     pub fn s3_unavailable(detail: impl Into<String>) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -494,9 +503,19 @@ pub fn map_create_db_error(error: DbError) -> ApiError {
     }
 }
 
-/// Map object-store failures to `503 s3_unavailable`.
+/// Map object-store failures to the stable API contract.
+///
+/// A bounded read that hits its cap becomes `413 payload_too_large`; every
+/// other failure stays `503 s3_unavailable`. `StoreError::Display` prints only
+/// the final key segment, so the logged detail never contains a full private
+/// object key.
 pub fn map_store_error(error: StoreError) -> ApiError {
-    ApiError::s3_unavailable(error.to_string())
+    match error {
+        StoreError::TooLarge { max_bytes, .. } => ApiError::payload_too_large(format!(
+            "private artifact exceeds the {max_bytes}-byte read cap"
+        )),
+        other => ApiError::s3_unavailable(other.to_string()),
+    }
 }
 
 /// Map publish/reindex failures.
@@ -739,6 +758,38 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"]["code"], "internal");
         assert!(body["error"]["requestId"].is_string());
+    }
+
+    #[test]
+    fn store_errors_redact_private_keys_and_map_too_large_to_413() {
+        let full_key = "arena/private-run-id/openai/gpt-5.5/build.log";
+        let backend = map_store_error(StoreError::Backend {
+            operation: "get_object",
+            key: full_key.into(),
+            message: "offline".into(),
+        });
+        assert_eq!(backend.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(backend.code, "s3_unavailable");
+        let detail = backend.detail.as_deref().unwrap();
+        assert!(detail.contains("build.log"), "{detail}");
+        assert!(!detail.contains("arena/private-run-id"), "{detail}");
+
+        let too_large = map_store_error(StoreError::TooLarge {
+            key: full_key.into(),
+            max_bytes: 5 * 1024 * 1024,
+        });
+        assert_eq!(too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(too_large.code, "payload_too_large");
+        assert!(
+            too_large.message.contains("5242880"),
+            "{}",
+            too_large.message
+        );
+        assert!(
+            !too_large.message.contains("arena/"),
+            "{}",
+            too_large.message
+        );
     }
 
     #[tokio::test]

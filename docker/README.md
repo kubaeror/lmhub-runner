@@ -1,4 +1,93 @@
-# Arena Docker images
+# Arena Docker images and compose stacks
+
+The repository ships two compose stacks:
+
+| File | Use |
+|------|-----|
+| `docker-compose.dev.yml` | Local Postgres 18.7 + MinIO + backend + frontend (ports 8080/8081, token `dev-token`) |
+| `docker-compose.coolify.yml` | Production/Coolify: external Postgres and SeaweedFS, private MinIO, no public backend port |
+
+Full architecture, API and operator instructions live in
+[`docs/arena.md`](../docs/arena.md) and
+[`docs/arena-runbook.md`](../docs/arena-runbook.md).
+
+## Local compose quickstart
+
+```bash
+docker compose -f docker-compose.dev.yml up -d postgres minio minio-init
+docker compose -f docker-compose.dev.yml up -d --build arena-backend arena-frontend
+open http://127.0.0.1:8081      # token: dev-token
+```
+
+The backend image build is the slow part (Rust release build + pnpm/Playwright
+seed). The dev stack uses committed local-only credentials, MinIO for
+`lmhub-cache`/private/preview, and provider keys from optional environment
+variables. `docker compose -f docker-compose.dev.yml down` stops it. Do **not**
+use `down -v` for routine cleanup: it also removes the shared
+`arena-pnpm-store` volume (and the dev socket/export volumes), which forces
+Docker to reseed the offline store and breaks any worker that is installing.
+Remove only a specific obsolete volume with `docker volume rm`, and never while
+workers may be installing.
+
+## Production compose notes
+
+- The backend image must be an immutable digest:
+  `ARENA_BACKEND_IMAGE=ghcr.io/OWNER/lmhub-arena-backend@sha256:...`. Compose
+  passes the same value as `WORKER_IMAGE`.
+- The backend has no published port; only the frontend publishes
+  `${ARENA_FRONTEND_PORT:-8080}:80` and proxies `/api/` to
+  `arena-backend:8080` over `arena-control`.
+- `arena-llm-sock` and `arena-pnpm-store` are pinned as **explicit volume
+  names** because the backend passes those names to the Docker API when it
+  creates worker containers. A Compose project prefix would make workers mount
+  empty volumes and break the offline install/LLM proxy.
+- MinIO is private/preview only. The public `lmhub-cache` bucket remains the
+  existing external SeaweedFS; `S3_*` points at it. Do not create another
+  public bucket in MinIO.
+- Upstream `minio/minio` and `quay.io/minio/minio` images were withdrawn in
+  2026, and `minio/mc` was archived. The compose files use the maintained
+  drop-in forks, pinned to multi-arch manifest-list digests:
+
+  ```text
+  pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+  pgsty/mc:RELEASE.2026-11-12T00-00-00Z@sha256:b532278b7a3747dbab6fe45eebb40a653efa704e6758e24e9d9ec54fc96c1800
+  ```
+
+  They keep the `minio`/`mc` commands, `MINIO_ROOT_*` variables, bucket/IAM API
+  and health endpoint used by `minio-init`. To update, resolve the new
+  multi-arch digest (`docker buildx imagetools inspect pgsty/minio:TAG` or
+  `docker manifest inspect`), change **both** compose files, run
+  `docker compose config`, and re-run the MinIO policy/rotation test. Never
+  replace the digest with a tag-only reference.
+- `docker/minio-init.sh` is idempotent: it waits for MinIO, creates buckets,
+  creates/updates the backend and display users, and applies
+  `docker/minio-policies/{backend,display}.json` (plus the dev-public policy
+  only when `MINIO_CREATE_PUBLIC_BUCKET=1`). It pipes credentials on stdin
+  instead of argv, never prints secrets, refuses non-default bucket names that
+  would not match the policy resources, and revokes stale users still attached
+  to the Arena policies when an access-key ID changes.
+- Install a private env copy with
+  `install -m 600 .env.arena.example .env.arena`, fill the placeholders, and
+  run `docker compose --env-file .env.arena -f docker-compose.coolify.yml config`.
+  `.env`, `.env.arena` and `.env.*` are git-ignored; only the example is
+  tracked. That command resolves secrets; use the example file when sharing
+  output.
+
+## Frontend image (`frontend.Dockerfile`)
+
+Build from the repository root (supported) or with `arena-frontend` as the
+context:
+
+```bash
+docker build -f docker/frontend.Dockerfile -t lmhub-arena-frontend:local .
+docker build -f docker/frontend.Dockerfile -t lmhub-arena-frontend:local arena-frontend
+```
+
+The multi-stage image installs pnpm `12.2.1`, runs the Vite build with the
+frozen lockfile, then serves `dist/` from `nginx:1.29-alpine`. Nginx provides
+SPA fallback, gzip and security headers, and proxies `/api/` (including SSE)
+to `arena-backend:8080` with `proxy_buffering off`, `X-Accel-Buffering: no`
+and a one-hour read timeout. `/healthz` is used by the image healthcheck.
 
 ## Backend/worker image (`backend.Dockerfile`)
 

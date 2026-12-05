@@ -1,0 +1,207 @@
+# Production/Coolify Arena stack.
+#
+#   install -m 600 .env.arena.example .env.arena   # then fill in real values
+#   docker compose --env-file .env.arena -f docker-compose.coolify.yml config
+#   docker compose --env-file .env.arena -f docker-compose.coolify.yml up -d
+#
+# Coolify sets the variables from its environment UI instead of a local
+# .env.arena. Required values are marked with `${VAR:?message}` so a missing
+# secret fails before a half-configured stack is created.
+#
+# `docker compose config` resolves these variables and therefore prints secret
+# values. Use the example file (or dummy values) when sharing config output.
+#
+# The backend has no published port. Only the frontend is reachable from the
+# Coolify proxy; Nginx proxies /api/ to arena-backend:8080 over the shared
+# arena-control network. The backend still joins `coolify` for egress to the
+# model providers and the external SeaweedFS public bucket.
+
+name: ${COMPOSE_PROJECT_NAME:-lmhub-arena-prod}
+
+services:
+  arena-backend:
+    # Use an immutable digest, not a tag. The same value is passed to workers
+    # as WORKER_IMAGE so backend and workers always run identical tooling.
+    image: ${ARENA_BACKEND_IMAGE:?set ARENA_BACKEND_IMAGE to the GHCR image digest}
+    command: ["arena", "serve"]
+    restart: unless-stopped
+    stop_grace_period: 120s
+    depends_on:
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      ARENA_BIND: 0.0.0.0:8080
+      ARENA_TOKEN: ${ARENA_TOKEN:?set ARENA_TOKEN}
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL to the external Postgres URL}
+      ARENA_TASKS_DIR: /opt/arena/tasks
+      ARENA_LLM_SOCKET: /run/arena/llm.sock
+      ARENA_LLM_SOCKET_VOLUME: arena-llm-sock
+      ARENA_EXPORT_ROOT: /var/lib/arena-exports
+      WORKER_IMAGE: ${ARENA_BACKEND_IMAGE:?set ARENA_BACKEND_IMAGE to the GHCR image digest}
+      # Private and preview artifacts live in the private MinIO. The public
+      # metrics bucket remains the existing external SeaweedFS lmhub-cache.
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_REGION: us-east-1
+      MINIO_PRIVATE_BUCKET: lmhub-arena-private
+      MINIO_PREVIEW_BUCKET: lmhub-arena-preview
+      MINIO_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY_ID:?set MINIO_ACCESS_KEY_ID}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_SECRET_ACCESS_KEY:?set MINIO_SECRET_ACCESS_KEY}
+      MINIO_FORCE_PATH_STYLE: "1"
+      S3_ENDPOINT: ${S3_ENDPOINT:?set S3_ENDPOINT to the external SeaweedFS endpoint}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_BUCKET: ${S3_BUCKET:-lmhub-cache}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?set S3_ACCESS_KEY_ID}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?set S3_SECRET_ACCESS_KEY}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-1}
+      # Provider credentials stay in the backend; worker containers get no
+      # environment at all (the dispatcher guarantees this).
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ARENA_WEBHOOK_SECRET: ${ARENA_WEBHOOK_SECRET:-}
+      BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+      BACKUP_S3_ACCESS_KEY_ID: ${BACKUP_S3_ACCESS_KEY_ID:-}
+      BACKUP_S3_SECRET_ACCESS_KEY: ${BACKUP_S3_SECRET_ACCESS_KEY:-}
+      MAX_CONCURRENT_RUNS: ${MAX_CONCURRENT_RUNS:-2}
+      RUN_TIMEOUT_SECS: ${RUN_TIMEOUT_SECS:-900}
+      BUILD_TIMEOUT_SECS: ${BUILD_TIMEOUT_SECS:-600}
+      RETENTION_PRIVATE_DAYS: ${RETENTION_PRIVATE_DAYS:-30}
+      RETENTION_PREVIEW_DAYS: ${RETENTION_PREVIEW_DAYS:-14}
+      RUST_LOG: ${RUST_LOG:-info}
+    expose:
+      - "8080"
+    volumes:
+      # The backend creates worker containers through the host daemon. This
+      # socket is effectively root on the host: never expose this container.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Worker-visible LLM proxy socket. The name must match
+      # ARENA_LLM_SOCKET_VOLUME because worker containers mount it by name.
+      - arena-llm-sock:/run/arena
+      - arena-exports:/var/lib/arena-exports
+      # Workers mount the fixed name `arena-pnpm-store`; mounting it here also
+      # seeds the empty volume from the backend image on first start.
+      - arena-pnpm-store:/work/.pnpm-store
+    healthcheck:
+      # Authenticated health check. The token is read from the environment by
+      # python3; it is never placed in the command line or health-check output.
+      test:
+        - CMD-SHELL
+        - >-
+          python3 -c 'import os,urllib.request,sys;
+          r=urllib.request.Request("http://127.0.0.1:8080/api/health",headers={"Authorization":"Bearer "+os.environ["ARENA_TOKEN"]});
+          sys.exit(0 if urllib.request.urlopen(r,timeout=5).status==200 else 1)'
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 180s
+    networks:
+      - coolify
+      - arena-control
+
+  arena-frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+    image: ${ARENA_FRONTEND_IMAGE:-lmhub-arena-frontend:prod}
+    restart: unless-stopped
+    depends_on:
+      arena-backend:
+        condition: service_healthy
+    ports:
+      - "${ARENA_FRONTEND_PORT:-8080}:80"
+    expose:
+      - "80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      # coolify lets the Coolify proxy reach the frontend; arena-control gives
+      # Nginx Docker DNS for `arena-backend:8080`.
+      - coolify
+      - arena-control
+
+  minio:
+    # Upstream minio/minio and quay.io/minio/minio images were withdrawn in
+    # 2026. pgsty/minio is the maintained, drop-in-compatible community fork.
+    # The digest is the multi-arch manifest list; update both compose files
+    # together and rerun the MinIO policy/rotation test. See docker/README.md.
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
+    volumes:
+      - arena-minio-data:/data
+    expose:
+      - "9000"
+      - "9001"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - arena-control
+
+  minio-init:
+    image: pgsty/mc:RELEASE.2026-11-12T00-00-00Z@sha256:b532278b7a3747dbab6fe45eebb40a653efa704e6758e24e9d9ec54fc96c1800
+    restart: "no"
+    entrypoint: ["/bin/sh", "/init/minio-init.sh"]
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
+      MINIO_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY_ID:?set MINIO_ACCESS_KEY_ID}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_SECRET_ACCESS_KEY:?set MINIO_SECRET_ACCESS_KEY}
+      MINIO_DISPLAY_ACCESS_KEY: ${MINIO_DISPLAY_ACCESS_KEY:?set MINIO_DISPLAY_ACCESS_KEY}
+      MINIO_DISPLAY_SECRET_KEY: ${MINIO_DISPLAY_SECRET_KEY:?set MINIO_DISPLAY_SECRET_KEY}
+      MINIO_PRIVATE_BUCKET: lmhub-arena-private
+      MINIO_PREVIEW_BUCKET: lmhub-arena-preview
+      # Production keeps lmhub-cache on the external SeaweedFS. Do not create
+      # a second public bucket here.
+      MINIO_CREATE_PUBLIC_BUCKET: "0"
+      MC_CONFIG_DIR: /tmp/mc
+    volumes:
+      - ./docker/minio-init.sh:/init/minio-init.sh:ro
+      - ./docker/minio-policies:/policies:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - arena-control
+
+networks:
+  # Created and managed by Coolify; the frontend joins it so the proxy can
+  # route to it, and the backend joins it for egress only.
+  coolify:
+    external: true
+  # Internal path between frontend, backend, MinIO and minio-init. No direct
+  # egress is required on this network.
+  arena-control:
+    internal: true
+
+volumes:
+  # Explicit names are required for the socket and pnpm volumes: the backend
+  # passes these names to the Docker API when it creates worker containers, so
+  # a Compose project prefix would make the worker mount an empty volume.
+  arena-llm-sock:
+    name: arena-llm-sock
+  arena-pnpm-store:
+    name: arena-pnpm-store
+  arena-minio-data:
+    name: arena-minio-data
+  arena-exports:
+    name: arena-exports

@@ -261,6 +261,14 @@ impl ArenaStore for RecordingStore {
         self.inner.get(key).await
     }
 
+    async fn get_bounded(
+        &self,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get_bounded(key, max_bytes).await
+    }
+
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
         self.inner.delete(key).await
     }

@@ -1,0 +1,7 @@
+# pnpm 12 supply-chain policy. Vite/Vitest need esbuild's postinstall to fetch
+# its platform binary; the exact user-event pin is deliberately allowed even
+# though it is newer than the default minimum release age.
+allowBuilds:
+  esbuild: true
+minimumReleaseAgeExclude:
+  - '@testing-library/user-event@14.6.14'

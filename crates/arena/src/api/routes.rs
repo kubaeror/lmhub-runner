@@ -1,9 +1,10 @@
 //! HTTP handlers and wire contracts for the admin API.
 //!
 //! Response shapes follow the plan exactly. The only additive fields are on
-//! `GET /api/runs/{id}` (`arenaId`, `eventsUrl`, `sourceUrl`) and the
-//! individual run row fields the plan requires. Unknown cost and unknown
-//! duration stay `null`; the API never fabricates `0` for missing data.
+//! `GET /api/runs/{id}` (`arenaId`, `eventsUrl`, `sourceUrl`, `manifestUrl`,
+//! `buildLogUrl`, `installLogUrl`) and the individual run row fields the plan
+//! requires. Unknown cost and unknown duration stay `null`; the API never
+//! fabricates `0` for missing data.
 
 use super::catalog::ResolvedModel;
 use super::events::{ApiEvent, SseTotals};
@@ -11,7 +12,9 @@ use super::{
     finish, json, map_db_error, map_publish_error, map_store_error, now_ts, query_param, read_json,
     read_optional_json, ApiError, ApiId, ApiState, RequestId,
 };
+use crate::build::LOG_MAX_BYTES;
 use crate::db::{ArenaCursor, NewArena, NewRun, MAX_LIST_LIMIT, MAX_MODELS, MAX_REPETITIONS};
+use crate::export::ArtifactManifest;
 use crate::s3::{run_object_key, validate_key};
 use crate::tasks::{load_task, TaskError};
 use crate::types::{
@@ -42,6 +45,10 @@ const MAX_NAME_BYTES: usize = 200;
 const MAX_MODEL_FIELD_BYTES: usize = 200;
 const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SOURCE_ENTRIES_SCANNED: usize = 50_000;
+/// Cap for the private `artifact-manifest.json` read by the admin SPA.
+const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+/// Only these private logs are exposed; the name is never used as a path.
+const LOG_NAMES: &[&str] = &["build", "install"];
 
 // ---------------------------------------------------------------------------
 // Wire contracts
@@ -126,6 +133,13 @@ pub struct RunDetail {
     pub result: Option<ResultV2>,
     pub events_url: String,
     pub source_url: String,
+    /// Private manifest endpoint; absent only when a run cannot be addressed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_log_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_log_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -924,10 +938,100 @@ async fn get_run_inner(state: &ApiState, id: &str, rid: &RequestId) -> Result<Re
             arena_id: run.arena_id.clone(),
             events_url: format!("/api/arenas/{}/events", run.arena_id),
             source_url: format!("/api/runs/{}/source", run.id),
+            manifest_url: Some(format!("/api/runs/{}/manifest", run.id)),
+            build_log_url: Some(format!("/api/runs/{}/log?name=build", run.id)),
+            install_log_url: Some(format!("/api/runs/{}/log?name=install", run.id)),
             run: run_row(&run),
             result,
         },
     ))
+}
+
+/// `GET /api/runs/{id}/manifest`
+///
+/// Returns the private `artifact-manifest.json` as parsed JSON. The raw object
+/// is capped before parsing so a corrupt/oversized document cannot exhaust
+/// memory; only document fields (never the bucket key) reach the caller.
+pub async fn run_manifest(
+    State(state): State<ApiState>,
+    Extension(rid): Extension<RequestId>,
+    ApiId(id): ApiId,
+) -> Response {
+    finish(&rid, run_manifest_inner(&state, &id).await)
+}
+
+async fn run_manifest_inner(state: &ApiState, id: &str) -> Result<Response, ApiError> {
+    let run_id = parse_uuid(id, "run id")?;
+    let run = state.repo.get_run(run_id).await.map_err(map_db_error)?;
+    let dir = artifact_dir(&run)?;
+    let key = run_object_key(&run.export_run_id, &dir, "artifact-manifest.json");
+    let bytes = state
+        .stores
+        .private
+        .get_bounded(
+            &key,
+            usize::try_from(MAX_MANIFEST_BYTES).unwrap_or(usize::MAX),
+        )
+        .await
+        .map_err(map_store_error)?
+        .ok_or_else(|| ApiError::not_found("artifact manifest not found for this run"))?;
+    let manifest: ArtifactManifest = serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError::validation("artifact manifest is not valid JSON"))?;
+    let mut response = json(StatusCode::OK, manifest);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+/// `GET /api/runs/{id}/log?name=build|install`
+///
+/// The name is an exact allowlist key, never a caller-controlled path: only
+/// `<name>.log` under the run's private artifact directory can be read. Logs
+/// are text documents capped by the exporter's `DEFAULT_LOG_MAX_BYTES`.
+pub async fn run_log(
+    State(state): State<ApiState>,
+    Extension(rid): Extension<RequestId>,
+    ApiId(id): ApiId,
+    request: axum::extract::Request,
+) -> Response {
+    finish(&rid, run_log_inner(&state, &id, request.uri()).await)
+}
+
+async fn run_log_inner(
+    state: &ApiState,
+    id: &str,
+    uri: &axum::http::Uri,
+) -> Result<Response, ApiError> {
+    let name = query_param(uri, "name")?;
+    let name = match name.as_deref() {
+        Some(name) if LOG_NAMES.contains(&name) => name.to_string(),
+        _ => return Err(ApiError::validation("name must be one of build, install")),
+    };
+    let run_id = parse_uuid(id, "run id")?;
+    let run = state.repo.get_run(run_id).await.map_err(map_db_error)?;
+    let dir = artifact_dir(&run)?;
+    let key = run_object_key(&run.export_run_id, &dir, &format!("{name}.log"));
+    let bytes = state
+        .stores
+        .private
+        .get_bounded(&key, usize::try_from(LOG_MAX_BYTES).unwrap_or(usize::MAX))
+        .await
+        .map_err(map_store_error)?
+        .ok_or_else(|| ApiError::not_found(format!("{name} log not found for this run")))?;
+    let mut response = (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        )],
+        axum::body::Body::from(bytes),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 /// `GET /api/runs/{id}/source`

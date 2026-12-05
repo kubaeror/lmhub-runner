@@ -1,3 +1,9 @@
 /target
 output/
 .cache/
+
+# Local secret files. The checked-in template is explicitly un-ignored.
+.env
+.env.arena
+.env.*
+!.env.arena.example
