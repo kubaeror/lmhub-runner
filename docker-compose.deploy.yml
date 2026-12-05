@@ -18,7 +18,10 @@ services:
       POSTGRES_PASSWORD: ${ARENA_DB_PASSWORD:?set ARENA_DB_PASSWORD}
       POSTGRES_DB: lmhub_arena
     volumes:
-      - arena-db-data:/var/lib/postgresql/data
+      # PostgreSQL 18+ stores data under a major-version directory; mounting
+      # the parent keeps pg_upgrade possible and avoids the image's
+      # "data in /var/lib/postgresql/data" refusal.
+      - arena-pg-data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U arena -d lmhub_arena"]
       interval: 10s
@@ -185,5 +188,5 @@ volumes:
     name: arena-minio-data
   arena-exports:
     name: arena-exports
-  arena-db-data:
-    name: arena-db-data
+  arena-pg-data:
+    name: arena-pg-data
