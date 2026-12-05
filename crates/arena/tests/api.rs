@@ -13,6 +13,7 @@ use lmhub_arena::api::catalog::{ProviderInfo, StaticCatalog};
 use lmhub_arena::api::client::{ArenaClient, ClientError};
 use lmhub_arena::api::events::{ApiEvent, EventHub, SseTotals};
 use lmhub_arena::api::health::{DiskUsage, FixedDiskHealth};
+use lmhub_arena::api::rate_limit::RateLimiter;
 use lmhub_arena::api::repo::{ApiRepository, MemoryRepository};
 use lmhub_arena::api::{router, ApiState, ArenaCanceller};
 use lmhub_arena::build::LOG_MAX_BYTES;
@@ -107,6 +108,13 @@ impl TestEnv {
             .state
             .clone()
             .with_disk_health(Arc::new(FixedDiskHealth(usage)), warn_percent);
+        env.router = router(env.state.clone());
+        env
+    }
+
+    fn with_rate_limiter(limiter: Arc<RateLimiter>) -> Self {
+        let mut env = Self::with_socket();
+        env.state = env.state.clone().with_rate_limiter(limiter);
         env.router = router(env.state.clone());
         env
     }
@@ -481,6 +489,47 @@ async fn request_id_is_echoed_in_headers_and_error_envelopes() {
     assert_eq!(headers.get("x-request-id").unwrap(), "client-request-42");
     let body = json(&bytes);
     assert_eq!(body["error"]["requestId"], "client-request-42");
+}
+
+#[tokio::test]
+async fn rate_limiter_returns_429_with_retry_after_and_is_per_client() {
+    let env = TestEnv::with_rate_limiter(Arc::new(RateLimiter::new(1, 1)));
+
+    let allowed = Request::builder()
+        .method(Method::GET)
+        .uri("/api/health")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header("x-forwarded-for", "198.51.100.20")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = call(&env, allowed).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let limited = Request::builder()
+        .method(Method::GET)
+        .uri("/api/health")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header("x-forwarded-for", "198.51.100.20")
+        .header("x-request-id", "rate-limited-1")
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, bytes) = call(&env, limited).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(headers.get("retry-after").unwrap(), "60");
+    assert_eq!(headers.get("x-request-id").unwrap(), "rate-limited-1");
+    let body = json(&bytes);
+    assert_eq!(body["error"]["code"], "rate_limited");
+    assert_eq!(body["error"]["requestId"], "rate-limited-1");
+
+    let other_client = Request::builder()
+        .method(Method::GET)
+        .uri("/api/health")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header("x-forwarded-for", "198.51.100.21")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = call(&env, other_client).await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]

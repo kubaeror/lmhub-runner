@@ -32,6 +32,10 @@ pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 2;
 pub const MAX_CONCURRENT_RUNS_CAP: usize = 64;
 pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 900;
 pub const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 600;
+/// Per-client sustained API request rate (public bearer-only path).
+pub const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 120;
+/// Per-client API burst capacity.
+pub const DEFAULT_RATE_LIMIT_BURST: u32 = 60;
 pub const DEFAULT_SOURCE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_PREVIEW_MAX_BYTES: u64 = 200 * 1024 * 1024;
 /// Per-run `/work` soft cap from the plan: 5 GiB, kill on exceed.
@@ -129,6 +133,10 @@ pub struct ArenaConfig {
     pub max_concurrent_runs: usize,
     pub run_timeout_secs: u64,
     pub build_timeout_secs: u64,
+    /// Per-client sustained request rate for the bearer-only `/api/*` path.
+    pub rate_limit_per_minute: u32,
+    /// Per-client burst capacity for the bearer-only `/api/*` path.
+    pub rate_limit_burst: u32,
     pub source_max_bytes: u64,
     pub preview_max_bytes: u64,
     /// Per-run `/work` soft cap; the worker cancels a run that exceeds it.
@@ -279,6 +287,11 @@ impl ArenaConfig {
             max_concurrent_runs,
             run_timeout_secs: get_u64("RUN_TIMEOUT_SECS", DEFAULT_RUN_TIMEOUT_SECS),
             build_timeout_secs: get_u64("BUILD_TIMEOUT_SECS", DEFAULT_BUILD_TIMEOUT_SECS),
+            rate_limit_per_minute: get_u32(
+                "ARENA_RATE_LIMIT_PER_MINUTE",
+                DEFAULT_RATE_LIMIT_PER_MINUTE,
+            ),
+            rate_limit_burst: get_u32("ARENA_RATE_LIMIT_BURST", DEFAULT_RATE_LIMIT_BURST),
             source_max_bytes: get_u64("SOURCE_MAX_BYTES", DEFAULT_SOURCE_MAX_BYTES),
             preview_max_bytes: get_u64("PREVIEW_MAX_BYTES", DEFAULT_PREVIEW_MAX_BYTES),
             work_max_bytes: get_u64("WORK_MAX_BYTES", DEFAULT_WORK_MAX_BYTES),
@@ -336,6 +349,12 @@ impl ArenaConfig {
         if self.build_timeout_secs == 0 {
             return Err(ConfigError::ZeroLimit("BUILD_TIMEOUT_SECS"));
         }
+        if self.rate_limit_per_minute == 0 {
+            return Err(ConfigError::ZeroLimit("ARENA_RATE_LIMIT_PER_MINUTE"));
+        }
+        if self.rate_limit_burst == 0 {
+            return Err(ConfigError::ZeroLimit("ARENA_RATE_LIMIT_BURST"));
+        }
         if self.source_max_bytes == 0 {
             return Err(ConfigError::ZeroLimit("SOURCE_MAX_BYTES"));
         }
@@ -385,6 +404,8 @@ mod tests {
         assert_eq!(config.max_concurrent_runs, DEFAULT_MAX_CONCURRENT_RUNS);
         assert_eq!(config.run_timeout_secs, DEFAULT_RUN_TIMEOUT_SECS);
         assert_eq!(config.build_timeout_secs, DEFAULT_BUILD_TIMEOUT_SECS);
+        assert_eq!(config.rate_limit_per_minute, DEFAULT_RATE_LIMIT_PER_MINUTE);
+        assert_eq!(config.rate_limit_burst, DEFAULT_RATE_LIMIT_BURST);
         assert_eq!(config.source_max_bytes, DEFAULT_SOURCE_MAX_BYTES);
         assert_eq!(config.preview_max_bytes, DEFAULT_PREVIEW_MAX_BYTES);
         assert_eq!(config.work_max_bytes, DEFAULT_WORK_MAX_BYTES);
@@ -443,6 +464,8 @@ mod tests {
             ("MAX_CONCURRENT_RUNS", "8"),
             ("RUN_TIMEOUT_SECS", "120"),
             ("BUILD_TIMEOUT_SECS", "60"),
+            ("ARENA_RATE_LIMIT_PER_MINUTE", "30"),
+            ("ARENA_RATE_LIMIT_BURST", "7"),
             ("SOURCE_MAX_BYTES", "1024"),
             ("PREVIEW_MAX_BYTES", "2048"),
             ("WORK_MAX_BYTES", "4096"),
@@ -490,6 +513,8 @@ mod tests {
         assert_eq!(config.max_concurrent_runs, 8);
         assert_eq!(config.run_timeout_secs, 120);
         assert_eq!(config.build_timeout_secs, 60);
+        assert_eq!(config.rate_limit_per_minute, 30);
+        assert_eq!(config.rate_limit_burst, 7);
         assert_eq!(config.source_max_bytes, 1024);
         assert_eq!(config.preview_max_bytes, 2048);
         assert_eq!(config.work_max_bytes, 4096);
