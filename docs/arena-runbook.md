@@ -140,6 +140,7 @@ the same keys in the Coolify environment UI. Never commit the filled-in file;
 | `ARENA_WEBHOOK_SECRET` | no | Only if a webhook integration is configured |
 | `BACKUP_S3_*` | no | Optional backup target understood by the binary; no backup job is scheduled here |
 | `MAX_CONCURRENT_RUNS`, `RUN_TIMEOUT_SECS`, `BUILD_TIMEOUT_SECS` | no | Defaults 2, 900, 600 |
+| `ARENA_RATE_LIMIT_PER_MINUTE`, `ARENA_RATE_LIMIT_BURST` | no | Per-client API token bucket; defaults 120/min, burst 60 |
 | `RETENTION_PRIVATE_DAYS`, `RETENTION_PREVIEW_DAYS` | no | Defaults 30, 14 |
 | `RUST_LOG` | no | Default `info`; never enable request-body/header logging |
 
@@ -461,6 +462,9 @@ Rollback:
 - Docker socket access is restricted to the backend host/Coolify project.
 - `ARENA_TOKEN` is long, random and stored as a secret.
 - Cloudflare Access protects the panel; bearer auth remains enabled.
+- If `/api/*` is Access-bypassed so the SPA and CLI can use the bearer token,
+  keep `ARENA_RATE_LIMIT_PER_MINUTE`/`_BURST` enabled and never expose the API
+  without the bearer check. The panel origin stays behind Access.
 - MinIO root credentials are not in the backend environment; the display user
   is preview-read-only; the backend user is private/preview only in production.
 - Workers: `--network none`, read-only rootfs, cap-drop, no environment, and the

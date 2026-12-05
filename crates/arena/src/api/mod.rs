@@ -12,6 +12,7 @@ pub mod catalog;
 pub mod client;
 pub mod events;
 pub mod health;
+pub mod rate_limit;
 pub mod repo;
 pub mod routes;
 #[cfg(unix)]
@@ -32,6 +33,7 @@ use catalog::CatalogProvider;
 use events::EventHub;
 use futures::FutureExt as _;
 use health::{DiskHealth, HostDiskHealth, DEFAULT_DISK_WARN_PERCENT};
+use rate_limit::{client_key, RateLimiter};
 use repo::ApiRepository;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -46,6 +48,8 @@ pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Header echoed on every response and embedded in every error envelope.
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
+/// Seconds until the client's next rate-limit token.
+pub const RETRY_AFTER_HEADER: &str = "retry-after";
 
 /// Side effect that stops active runs after the database records a cancel.
 ///
@@ -93,6 +97,8 @@ pub struct ApiState {
     /// SSE keep-alive interval. Production keeps the 15 s contract; tests
     /// shorten it so heartbeat behavior is observable without sleeping.
     pub sse_heartbeat: Duration,
+    /// Per-client token bucket for the public bearer-only API path.
+    pub rate_limiter: Arc<RateLimiter>,
 }
 
 impl ApiState {
@@ -121,6 +127,10 @@ impl ApiState {
         tasks_dir: PathBuf,
         index_lock: Arc<dyn IndexLock>,
     ) -> Self {
+        let rate_limiter = Arc::new(RateLimiter::new(
+            config.rate_limit_per_minute,
+            config.rate_limit_burst,
+        ));
         Self {
             repo,
             stores,
@@ -135,7 +145,15 @@ impl ApiState {
             disk: Arc::new(HostDiskHealth::default()),
             disk_warn_percent: DEFAULT_DISK_WARN_PERCENT,
             sse_heartbeat: events::SSE_HEARTBEAT,
+            rate_limiter,
         }
+    }
+
+    /// Replace the rate limiter (tests use a tiny bucket; production uses the
+    /// configured per-IP limits).
+    pub fn with_rate_limiter(mut self, limiter: Arc<RateLimiter>) -> Self {
+        self.rate_limiter = limiter;
+        self
     }
 
     pub fn with_arena_canceller(mut self, canceller: Arc<dyn ArenaCanceller>) -> Self {
@@ -254,6 +272,33 @@ async fn api_middleware(
 ) -> Response {
     let request_id = RequestId::from_headers(request.headers());
     request.extensions_mut().insert(request_id.clone());
+
+    // Rate limit before authentication: invalid-token brute force must be
+    // bounded too. The identity comes from the edge proxy headers; direct
+    // origin access is not exposed.
+    let client = client_key(request.headers());
+    if let Some(retry_after) = state.rate_limiter.check(&client) {
+        tracing::warn!(
+            request_id = %request_id.0,
+            client = %client,
+            method = %request.method(),
+            path = %request.uri().path(),
+            retry_after,
+            "arena api request rate-limited"
+        );
+        let mut response = ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many requests; retry later",
+        )
+        .response(&request_id);
+        if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+            response
+                .headers_mut()
+                .insert(header::HeaderName::from_static(RETRY_AFTER_HEADER), value);
+        }
+        return add_common_headers(response, &request_id);
+    }
 
     if !request_is_authorized(state.token.expose(), request.headers()) {
         tracing::warn!(
