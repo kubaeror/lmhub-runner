@@ -52,7 +52,11 @@ services:
       DATABASE_URL: postgres://arena:${ARENA_DB_PASSWORD:?set ARENA_DB_PASSWORD}@arena-postgres:5432/lmhub_arena
       ARENA_TASKS_DIR: /opt/arena/tasks
       ARENA_LLM_SOCKET: /run/arena/llm.sock
-      ARENA_LLM_SOCKET_VOLUME: arena-llm-sock
+      # Coolify prefixes compose volumes with the application UUID. Workers
+      # are created by the backend through the Docker API by concrete name,
+      # so both names must use the same prefix as the compose volume.
+      ARENA_LLM_SOCKET_VOLUME: ${ARENA_VOLUME_PREFIX:?set ARENA_VOLUME_PREFIX}_arena-llm-sock
+      ARENA_PNPM_STORE_VOLUME: ${ARENA_VOLUME_PREFIX:?set ARENA_VOLUME_PREFIX}_arena-pnpm-store
       ARENA_EXPORT_ROOT: /var/lib/arena-exports
       # The same local image built by this compose app; workers never pull.
       WORKER_IMAGE: lmhub-arena-backend:deploy

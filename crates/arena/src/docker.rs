@@ -255,7 +255,12 @@ impl DockerRuntime {
             worker_command: Some(production_worker_command()),
             socket_volume: env_non_empty("ARENA_LLM_SOCKET_VOLUME")
                 .unwrap_or_else(|| DEFAULT_SOCKET_VOLUME.to_string()),
-            pnpm_store_volume: DEFAULT_PNPM_STORE_VOLUME.to_string(),
+            // Coolify prefixes Compose volumes with the application UUID.
+            // The backend must hand the same concrete name to worker
+            // containers, so deployments override this alongside the socket
+            // volume (see docker-compose.deploy.yml).
+            pnpm_store_volume: env_non_empty("ARENA_PNPM_STORE_VOLUME")
+                .unwrap_or_else(|| DEFAULT_PNPM_STORE_VOLUME.to_string()),
             socket_group: DEFAULT_SOCKET_GROUP.to_string(),
             helper_grace: DEFAULT_HELPER_GRACE,
             stop_fault: None,
