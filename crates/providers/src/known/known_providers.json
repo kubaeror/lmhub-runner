@@ -338,7 +338,7 @@
       "key_envs": [
         "AMD_API_KEY"
       ],
-      "name": "AMD",
+      "name": "AMD Token Factory (China)",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -350,7 +350,7 @@
       "key_envs": [
         "AMD_TOKENLAB_API_KEY"
       ],
-      "name": "AMD Token Lab",
+      "name": "AMD Token Lab (Global)",
       "npm": "@ai-sdk/openai-compatible"
     },
     {
@@ -3167,6 +3167,18 @@
       "npm": "@ai-sdk/openai-compatible"
     },
     {
+      "api": "https://api.subq.ai/v1",
+      "env": [
+        "SUBQ_API_KEY"
+      ],
+      "id": "subq",
+      "key_envs": [
+        "SUBQ_API_KEY"
+      ],
+      "name": "SubQ",
+      "npm": "@ai-sdk/openai-compatible"
+    },
+    {
       "api": "https://api.superbot.gg/v1",
       "env": [
         "SUPERBOT_API_KEY"
@@ -3938,6 +3950,6 @@
       "npm": "@ai-sdk/openai-compatible"
     }
   ],
-  "snapshot_version": "ee1f518d4d3c319d",
+  "snapshot_version": "0556f54c38144f85",
   "source": "models.dev"
 }
